@@ -144,17 +144,14 @@ class Papelera(unittest.TestCase):
         with self.assertRaises(ErrorCarpeta):
             self.c.leer(f"{cmod.PAPELERA}/{ant[0].name}")
 
-    def test_tope_borra_lo_mas_viejo_nunca_lo_vivo(self):
+    def test_tope_niega_y_no_borra(self):
         with mock.patch.object(cmod, "TOPE_PAPELERA_ARCHIVOS", 3):
-            for i in range(7):
+            for i in range(4):
                 self.c.guardar("a.md", f"v{i}".encode(), reemplazar=True)
-        self.assertEqual((self.raiz / "a.md").read_bytes(), b"v6")
-        self.assertEqual([x.read_bytes() for x in self.anteriores()], [b"v3", b"v4", b"v5"])
-
-    def test_podar_nunca_la_recien_guardada(self):
-        entradas = [("a.20260101-000000-000000-aaaaaa", 10), ("b.20260102-000000-000000-bbbbbb", 900_000_000)]
-        self.assertEqual(cmod.podar(entradas, "b.20260102-000000-000000-bbbbbb"), ["a.20260101-000000-000000-aaaaaa"])
-        self.assertEqual(cmod.podar([("x.1", 1)], "x.1"), [])
+            with self.assertRaisesRegex(ErrorCarpeta, "llena"):
+                self.c.guardar("a.md", b"v4", reemplazar=True)
+        self.assertEqual((self.raiz / "a.md").read_bytes(), b"v3")
+        self.assertEqual([x.read_bytes() for x in self.anteriores()], [b"v0", b"v1", b"v2"])
 
     def test_papelera_plantada_como_enlace(self):
         fuera = Path(self.tmp.name) / "fuera"
@@ -247,7 +244,8 @@ class _FalsoWin:
     def ocultar(self, ruta):
         self.ocultos.append(ruta)
 
-    def marcar_de_internet(self, ruta):
+    def marcar_de_internet(self, ruta, raiz):
+        assert windows.dentro(os.path.realpath(ruta), raiz)
         self.marcados.append(ruta)
 
 

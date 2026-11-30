@@ -12,25 +12,31 @@ El candado está aquí y no en las reglas del asistente (las reglas ayudan; esto
     webp): nada ejecutable, ni html, ni svg.
   · En macOS y Linux se camina componente por componente con descriptores (`dir_fd`) y `O_NOFOLLOW`: un enlace
     simbólico dentro de la carpeta (aunque lo cree el propio asistente, y aunque aparezca entre la revisión y la
-    escritura) no saca a nadie. En Windows, ningún componente puede ser un enlace ni un punto de reanálisis, y la
-    ruta real tiene que quedar dentro.
+    escritura) no saca a nadie. En Windows, ningún componente puede ser un ENLACE (punto de reanálisis con el bit
+    «name surrogate»: uniones, enlaces simbólicos), y lo abierto tiene que quedar dentro; los de OneDrive y archivos a
+    petición sí se admiten.
   · Leer: sólo archivos normales y con un solo nombre (un vínculo duro a un archivo de fuera no se lee).
   · Guardar: nunca pisa («nombre (2).ext») salvo que se pida en esa misma llamada, y entonces la versión de antes
-    se guarda en `.puente-obed-anteriores/` dentro de la carpeta (con tope: se van las más viejas de ahí, nunca un
-    archivo vivo). La escritura es atómica. No hay borrar.
+    se guarda en `.puente-obed-anteriores/` dentro de la carpeta. De ahí sólo se poda POR RUTA (de cada archivo se
+    guardan sus últimas 20 versiones, y nunca se borra una de menos de 30 días); el tope total NUNCA borra: si la
+    carpeta de versiones está llena, el reemplazo se niega y el archivo de ahora se queda igual. La escritura es
+    atómica. No hay borrar.
   · La carpeta elegida se vuelve a comprobar al arrancar: si alguien la cambió por un enlace, no se trabaja.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import secrets
 import stat
 import sys
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+
+from puente_obed.windows import es_enlace_windows
 
 ES_WINDOWS = sys.platform == "win32"
 
@@ -56,13 +62,19 @@ TOPE_GUARDAR = 50_000_000
 MAX_COMPONENTES = 12
 
 # ★ LA LISTA ÚNICA de configuración e instrucciones de asistentes que las herramientas NO leen ni escriben, en ningún
-#   nivel de la carpeta, sin distinguir mayúsculas. Además, cualquier .json/.jsonc/.toml con «mcp» en el nombre. Lo que
-#   empieza con punto ya se niega aparte (.mcp.json, .cursorrules, .claude/, .codex/…), y aun así se nombra aquí.
+#   nivel de la carpeta, sin distinguir mayúsculas (como archivo o como carpeta). Además, cualquier .json/.jsonc/.toml
+#   con «mcp» en el nombre. Lo que empieza con punto ya se niega aparte, por ser oculto (.mcp.json, .cursorrules,
+#   .windsurfrules, .goosehints y las carpetas .claude, .codex, .gemini, .qwen, .crush, .kiro, .continue, .github,
+#   .cursor…), y aun así se nombra aquí para que la lista diga todo lo que cargan solos.
 CONFIG_DE_ASISTENTES = frozenset({
-    "claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md",
-    "opencode.json", "opencode.jsonc", "crush.json", ".mcp.json", "mcp.json",
-    "settings.json", "settings.local.json", "config.toml", "claude_desktop_config.json",
-    ".cursorrules", ".windsurfrules",
+    # instrucciones
+    "claude.md", "claude.local.md", "agents.md", "agents.override.md", "agent.md", "gemini.md", "qwen.md", "crush.md",
+    "warp.md", "conventions.md", "copilot-instructions.md", ".goosehints", ".cursorrules", ".windsurfrules",
+    # configuración (algunas arrancan servidores MCP locales solas)
+    "opencode.json", "opencode.jsonc", "crush.json", ".mcp.json", "mcp.json", "settings.json", "settings.local.json",
+    "config.toml", "claude_desktop_config.json",
+    # carpetas
+    ".claude", ".codex", ".gemini", ".qwen", ".crush", ".kiro", ".continue", ".github", ".cursor",
 })
 
 
@@ -76,6 +88,8 @@ def es_config_de_asistente(nombre: str) -> bool:
 PAPELERA = ".puente-obed-anteriores"
 TOPE_PAPELERA_ARCHIVOS = 200
 TOPE_PAPELERA_BYTES = 500_000_000
+GUARDAR_POR_RUTA = 20
+DIAS_MINIMOS = 30
 CARPETA_CAMBIO = ("La carpeta de trabajo cambió desde que la elegiste (ahora es un enlace o apunta a otro sitio). Por "
                   "seguridad, las herramientas de carpeta no trabajan. Vuelve a elegirla con «obed-puente carpeta».")
 _PROHIBIDOS = set('<>:"|?*')
@@ -84,7 +98,6 @@ _RESERVADOS = {"con", "prn", "aux", "nul", "conin$", "conout$", "clock$"} | {
 
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _ARCH = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
 class ErrorCarpeta(ValueError):
@@ -147,7 +160,7 @@ def comprobar_raiz_guardada(ruta: str | None) -> Path:
             st = os.lstat(actual)
         except FileNotFoundError:
             break  # lo que falta se crea al guardar (y se vuelve a comprobar al abrir)
-        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE or not stat.S_ISDIR(st.st_mode):
+        if es_enlace(st) or not stat.S_ISDIR(st.st_mode):
             raise ErrorCarpeta(CARPETA_CAMBIO)
     if os.path.normcase(str(validar_raiz(guardada))) != os.path.normcase(guardada):
         raise ErrorCarpeta(CARPETA_CAMBIO)
@@ -225,27 +238,63 @@ def _limpio(nombre: str) -> str:
 # ── La papelera de versiones anteriores ──────────────────────────────────────
 
 NO_ANTERIOR = "No pude guardar la versión anterior en .puente-obed-anteriores; no se reemplazó nada."
+LLENA = ("La carpeta de versiones anteriores (.puente-obed-anteriores, dentro de tu carpeta de trabajo) está llena: no "
+         "se reemplazó nada y el archivo de ahora sigue igual. Guárdalo con otro nombre, o vacía esa carpeta tú.")
 
 
-def nombre_anterior(ps: list[str]) -> str:
-    """`<ruta-aplanada>.<fecha>`: «reportes__octubre.pdf.20261130-101500-123456-a1b2c3» (cabe en 255 bytes)."""
-    sello = datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-" + secrets.token_hex(3)
-    plano = "__".join(ps).encode("utf-8")[: 250 - len(sello)].decode("utf-8", "ignore")
-    return f"{plano}.{sello}"
+def es_enlace(st: os.stat_result) -> bool:
+    """¿Un enlace? Un enlace simbólico, o en Windows un punto de reanálisis que es ENLACE (ver windows.es_enlace)."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return es_enlace_windows(getattr(st, "st_file_attributes", 0), getattr(st, "st_reparse_tag", 0))
 
 
-def podar(entradas: list[tuple[str, int]], conservar: str) -> list[str]:
-    """Qué borrar de la papelera (lo más viejo primero) para quedar en el tope. Nunca `conservar` (la que se acaba de
-    guardar), y nunca nada fuera de la papelera: sólo recibe sus entradas."""
-    n, total = len(entradas), sum(t for _, t in entradas)
-    borrar = []
-    for nombre, tam in sorted(entradas, key=lambda e: e[0].rsplit(".", 1)[-1]):
-        if n <= TOPE_PAPELERA_ARCHIVOS and total <= TOPE_PAPELERA_BYTES:
-            break
-        if nombre == conservar:
-            continue
-        borrar.append(nombre)
-        n, total = n - 1, total - tam
+def clave_de_ruta(ps: list[str]) -> str:
+    """Una clave por ruta (sin distinguir mayúsculas): agrupa las versiones de un mismo archivo sin confundir
+    «a/b.md» con «a__b.md»."""
+    return hashlib.sha256("/".join(ps).casefold().encode("utf-8")).hexdigest()[:10]
+
+
+def nombre_anterior(ps: list[str], ahora: datetime | None = None) -> str:
+    """`<ruta-aplanada>.<clave>.<fecha>`: «reportes__octubre.pdf.a1b2c3d4e5.20261130-101500-123456-f0e1d2»."""
+    sello = (ahora or datetime.now()).strftime("%Y%m%d-%H%M%S-%f") + "-" + secrets.token_hex(3)
+    cola = f".{clave_de_ruta(ps)}.{sello}"
+    plano = "__".join(ps).encode("utf-8")[: 250 - len(cola)].decode("utf-8", "ignore")
+    return plano + cola
+
+
+def _clave_y_fecha(nombre: str) -> tuple[str | None, datetime | None]:
+    trozos = nombre.rsplit(".", 2)
+    if len(trozos) != 3 or not re.fullmatch(r"[0-9a-f]{10}", trozos[1]):
+        return None, None
+    try:
+        return trozos[1], datetime.strptime(trozos[2][:22], "%Y%m%d-%H%M%S-%f")
+    except ValueError:
+        return trozos[1], None
+
+
+def plan_papelera(entradas: list[tuple[str, int]], ps: list[str], tam_nuevo: int,
+                  ahora: datetime | None = None) -> list[str]:
+    """Antes de guardar una versión más de `ps`: qué podar, o `ErrorCarpeta(LLENA)` si no cabe.
+
+    Sólo se podan versiones de la MISMA ruta, más allá de sus últimas `GUARDAR_POR_RUTA`, y sólo si tienen más de
+    `DIAS_MINIMOS` días (así un archivo de relleno reemplazado mil veces sólo saca versiones del relleno, y nunca las
+    de otro archivo). El tope total NUNCA borra: si después de eso no cabe, se niega el reemplazo. Lo que no se
+    entiende (otro nombre, sin fecha) no se borra nunca."""
+    ahora = ahora or datetime.now()
+    clave = clave_de_ruta(ps)
+    mias = []
+    for nombre, _ in entradas:
+        c, f = _clave_y_fecha(nombre)
+        if c == clave and f is not None:
+            mias.append((f, nombre))
+    mias.sort(reverse=True)
+    borrar = [n for i, (f, n) in enumerate(mias)
+              if i >= GUARDAR_POR_RUTA - 1 and ahora - f > timedelta(days=DIAS_MINIMOS)]
+    fuera = set(borrar)
+    quedan = [(n, t) for n, t in entradas if n not in fuera]
+    if len(quedan) + 1 > TOPE_PAPELERA_ARCHIVOS or sum(t for _, t in quedan) + tam_nuevo > TOPE_PAPELERA_BYTES:
+        raise ErrorCarpeta(LLENA)
     return borrar
 
 
@@ -323,7 +372,7 @@ class Carpeta:
                 continue
             rel = prefijo + _limpio(e.name)
             st = e.stat(follow_symlinks=False)
-            if e.is_symlink() or getattr(st, "st_file_attributes", 0) & _REPARSE:
+            if e.is_symlink() or es_enlace(st):
                 out.append({"ruta": rel, "tipo": "enlace (no se sigue)"})
             elif e.is_dir(follow_symlinks=False):
                 out.append({"ruta": rel + "/", "tipo": "carpeta"})
@@ -424,7 +473,7 @@ class Carpeta:
                 if st is not None:
                     if stat.S_ISDIR(st.st_mode):
                         raise ErrorCarpeta(f"«{ps[-1]}» es una carpeta.")
-                    self._apartar_posix(fd_dir, ps)
+                    self._apartar_posix(fd_dir, ps, st.st_size)
                 # rename sustituye la ENTRADA (si era un enlace, se va el enlace; nunca escribe a través de él)
                 os.replace(tmp, ps[-1], src_dir_fd=fd_dir, dst_dir_fd=fd_dir)
                 return ps[-1]
@@ -446,9 +495,9 @@ class Carpeta:
                 pass
             os.close(fd_dir)
 
-    def _apartar_posix(self, fd_dir: int, ps: list[str]) -> None:
+    def _apartar_posix(self, fd_dir: int, ps: list[str], tam: int) -> None:
         """Lo que se va a reemplazar se queda en la papelera: un vínculo duro si se puede (así el reemplazo sigue
-        siendo atómico); si no, se mueve. Si no se puede guardar, no se reemplaza."""
+        siendo atómico); si no, se mueve. Si no se puede guardar, o la papelera está llena, no se reemplaza."""
         fd_raiz = self._abrir_raiz(crear=False)
         try:
             try:
@@ -462,14 +511,6 @@ class Carpeta:
         finally:
             os.close(fd_raiz)
         try:
-            dest = nombre_anterior(ps)
-            try:
-                os.link(ps[-1], dest, src_dir_fd=fd_dir, dst_dir_fd=fd_pap, follow_symlinks=False)
-            except (OSError, NotImplementedError):
-                try:
-                    os.rename(ps[-1], dest, src_dir_fd=fd_dir, dst_dir_fd=fd_pap)
-                except OSError:
-                    raise ErrorCarpeta(NO_ANTERIOR) from None
             entradas = []
             with os.scandir(fd_pap) as it:
                 for e in it:
@@ -479,7 +520,16 @@ class Carpeta:
                         continue
                     if not stat.S_ISDIR(st.st_mode):
                         entradas.append((e.name, st.st_size))
-            for nombre in podar(entradas, dest):
+            borrar = plan_papelera(entradas, ps, tam)  # si no cabe, se niega ANTES de tocar nada
+            dest = nombre_anterior(ps)
+            try:
+                os.link(ps[-1], dest, src_dir_fd=fd_dir, dst_dir_fd=fd_pap, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                try:
+                    os.rename(ps[-1], dest, src_dir_fd=fd_dir, dst_dir_fd=fd_pap)
+                except OSError:
+                    raise ErrorCarpeta(NO_ANTERIOR) from None
+            for nombre in borrar:
                 try:
                     os.unlink(nombre, dir_fd=fd_pap)
                 except OSError:
@@ -528,7 +578,7 @@ class Carpeta:
                             break
                 if final is None:
                     raise ErrorCarpeta("Ya hay demasiados archivos con ese nombre; elige otro.")
-                w.marcar_de_internet(os.path.join(cam.ruta, final))
+                w.marcar_de_internet(os.path.join(cam.ruta, final), str(self.raiz))
                 return final
             finally:
                 try:
@@ -545,18 +595,20 @@ class Carpeta:
     def _apartar_win(self, cam, ps: list[str]) -> None:
         w = self._win
         try:
+            tam = os.stat(os.path.join(cam.ruta, ps[-1]), follow_symlinks=False).st_size
             with self._camino([PAPELERA], crear=True) as pap:
                 w.ocultar(pap.ruta)
-                dest = nombre_anterior(ps)
-                if not w.mover(os.path.join(cam.ruta, ps[-1]), os.path.join(pap.ruta, dest), reemplazar=False):
-                    raise ErrorCarpeta(NO_ANTERIOR)
                 entradas = []
                 with os.scandir(pap.ruta) as it:
                     for e in it:
                         st = e.stat(follow_symlinks=False)
-                        if stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & _REPARSE:
+                        if stat.S_ISREG(st.st_mode) and not es_enlace(st):
                             entradas.append((e.name, st.st_size))
-                for nombre in podar(entradas, dest):
+                borrar = plan_papelera(entradas, ps, tam)  # si no cabe, se niega ANTES de tocar nada
+                dest = nombre_anterior(ps)
+                if not w.mover(os.path.join(cam.ruta, ps[-1]), os.path.join(pap.ruta, dest), reemplazar=False):
+                    raise ErrorCarpeta(NO_ANTERIOR)
+                for nombre in borrar:
                     try:
                         os.unlink(os.path.join(pap.ruta, nombre))
                     except OSError:

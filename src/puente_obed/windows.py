@@ -1,7 +1,9 @@
 """Lo de Windows para la carpeta: abrir por «handle» y comprobar DÓNDE quedó lo abierto antes de leer o escribir.
 
 Por qué: en Windows una unión (`mklink /J`, que no pide administrador) puede cambiar una carpeta por una puerta a
-otro sitio entre «revisar la ruta» y «abrirla». Aquí no se confía en la ruta: se abre, y sobre lo abierto
+otro sitio entre «revisar la ruta» y «abrirla». Sólo cuentan como enlace los puntos de reanálisis con el bit «name
+surrogate» (uniones, enlaces simbólicos…); los de OneDrive y los archivos a petición (0x9000xxxx) no lo llevan y sí
+se admiten, para que alguien con Documentos en OneDrive pueda usar el puente. Aquí no se confía en la ruta: se abre, y sobre lo abierto
 (`GetFinalPathNameByHandleW`) se comprueba que quede dentro de la carpeta real antes del primer byte. Las carpetas del
 camino se mantienen abiertas SIN permiso de borrar ni renombrar mientras dura la operación (nadie las cambia por una
 unión a media marcha), y se abren sin seguir puntos de reanálisis (si una es una unión, se ve y se niega).
@@ -17,6 +19,7 @@ import secrets
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 FILE_ATTRIBUTE_HIDDEN = 0x2
+NOMBRE_SUSTITUTO = 0x20000000  # el bit «name surrogate» de una etiqueta de reanálisis: es un enlace
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -31,10 +34,20 @@ _MOVEFILE_REPLACE_EXISTING = 0x1
 _MOVEFILE_WRITE_THROUGH = 0x8
 _ERROR_ALREADY_EXISTS = (80, 183)
 _FILE_DISPOSITION_INFO = 4
+_FILE_ATTRIBUTE_TAG_INFO = 9
 
 
 class FueraDeLaRaiz(OSError):
     """Lo abierto no queda dentro de la carpeta de trabajo (o es un enlace)."""
+
+
+def es_enlace_windows(atributos: int, etiqueta: int) -> bool:
+    """¿Este punto de reanálisis es un ENLACE? Sí si su etiqueta lleva el bit «name surrogate» (uniones 0xA0000003,
+    enlaces simbólicos 0xA000000C…). No los de OneDrive y archivos a petición (0x9000xxxx). Sin etiqueta conocida,
+    por si acaso, sí."""
+    if not atributos & FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return etiqueta == 0 or bool(etiqueta & NOMBRE_SUSTITUTO)
 
 
 def limpiar_final(p: str) -> str:
@@ -84,6 +97,8 @@ def _kernel32():  # pragma: no cover - sólo en Windows
     k.SetFileInformationByHandle.restype = w.BOOL
     k.SetFileAttributesW.argtypes = [w.LPCWSTR, w.DWORD]
     k.SetFileAttributesW.restype = w.BOOL
+    k.GetFileInformationByHandleEx.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+    k.GetFileInformationByHandleEx.restype = w.BOOL
     _k32 = k
     return k
 
@@ -125,6 +140,25 @@ def ruta_final(h) -> str:  # pragma: no cover
     if n == 0 or n >= 1024:
         raise _error()
     return limpiar_final(buf.value)
+
+
+def _etiqueta(h) -> tuple[int, int]:  # pragma: no cover
+    """(atributos, etiqueta de reanálisis) del handle (FILE_ATTRIBUTE_TAG_INFO)."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Tag(ctypes.Structure):
+        _fields_ = [("attr", w.DWORD), ("tag", w.DWORD)]
+
+    t = Tag()
+    if not _kernel32().GetFileInformationByHandleEx(h, _FILE_ATTRIBUTE_TAG_INFO, ctypes.byref(t), ctypes.sizeof(t)):
+        raise _error()
+    return int(t.attr), int(t.tag)
+
+
+def _enlace(h) -> bool:  # pragma: no cover
+    attr, tag = _etiqueta(h)
+    return es_enlace_windows(attr, tag)
 
 
 def _info(h) -> tuple[int, int]:  # pragma: no cover
@@ -170,7 +204,7 @@ class Camino:  # pragma: no cover - sólo en Windows
                                _FLAG_BACKUP_SEMANTICS | _FLAG_OPEN_REPARSE_POINT)
                 self.handles.append(h)
                 attr, _ = _info(h)
-                if attr & FILE_ATTRIBUTE_REPARSE_POINT or not attr & FILE_ATTRIBUTE_DIRECTORY:
+                if _enlace(h) or not attr & FILE_ATTRIBUTE_DIRECTORY:
                     raise FueraDeLaRaiz(f"«{p or actual}» es un enlace o no es una carpeta")
                 final = ruta_final(h)
                 if not dentro(final, self.raiz):
@@ -192,11 +226,21 @@ def leer(camino: Camino, nombre: str, tope: int) -> tuple[bytes, int, int]:  # p
     """Lee por handle tras comprobarlo. Devuelve (datos, atributos, nombres en el disco)."""
     import msvcrt
 
-    h = _abrir(os.path.join(camino.ruta, nombre), _GENERIC_READ, _SHARE_READ, _OPEN_EXISTING, _FLAG_OPEN_REPARSE_POINT)
+    ruta = os.path.join(camino.ruta, nombre)
+    h = _abrir(ruta, _GENERIC_READ, _SHARE_READ, _OPEN_EXISTING, _FLAG_OPEN_REPARSE_POINT)
     try:
         attr, links = _info(h)
-        if attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY):
+        if _enlace(h) or attr & FILE_ATTRIBUTE_DIRECTORY:
             raise FueraDeLaRaiz("es un enlace o una carpeta")
+        if attr & FILE_ATTRIBUTE_REPARSE_POINT:
+            # Un archivo de OneDrive o a petición: se vuelve a abrir SIN «abrir el punto de reanálisis» para que el
+            # sistema lo baje, y se vuelve a comprobar lo abierto.
+            _cerrar(h)
+            h = None
+            h = _abrir(ruta, _GENERIC_READ, _SHARE_READ, _OPEN_EXISTING, 0)
+            attr, links = _info(h)
+            if _enlace(h) or attr & FILE_ATTRIBUTE_DIRECTORY:
+                raise FueraDeLaRaiz("es un enlace o una carpeta")
         if not dentro(ruta_final(h), camino.raiz):
             raise FueraDeLaRaiz("sale de la carpeta de trabajo")
         if links > 1:
@@ -257,7 +301,7 @@ def revisar_destino(camino: Camino, nombre: str) -> bool:  # pragma: no cover
         raise
     try:
         attr, _ = _info(h)
-        if attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY):
+        if _enlace(h) or attr & FILE_ATTRIBUTE_DIRECTORY:
             raise FueraDeLaRaiz("el destino es un enlace o una carpeta")
         if not dentro(ruta_final(h), camino.raiz):
             raise FueraDeLaRaiz("el destino sale de la carpeta de trabajo")
@@ -282,9 +326,21 @@ def ocultar(ruta: str) -> None:  # pragma: no cover
     _kernel32().SetFileAttributesW(ruta, FILE_ATTRIBUTE_HIDDEN)
 
 
-def marcar_de_internet(ruta: str) -> None:  # pragma: no cover
+def marcar_de_internet(ruta: str, raiz: str) -> None:  # pragma: no cover
     """La «marca de la web» (Zone.Identifier, ZoneId=3): Office lo abre en vista protegida. Lo que se guarda lo escribe
-    un modelo o viene de una descarga: no es de confianza. Si el disco no admite flujos (FAT), no pasa nada."""
+    un modelo o viene de una descarga: no es de confianza. Antes se comprueba, sobre el handle, que el archivo no sea
+    un enlace y quede dentro (para no escribir el flujo en otro sitio). Si el disco no admite flujos (FAT), nada."""
+    try:
+        h = _abrir(ruta, _FILE_READ_ATTRIBUTES, _SHARE_READ | _SHARE_WRITE | _SHARE_DELETE, _OPEN_EXISTING,
+                   _FLAG_OPEN_REPARSE_POINT | _FLAG_BACKUP_SEMANTICS)
+    except OSError:
+        return
+    try:
+        attr, _ = _info(h)
+        if _enlace(h) or attr & FILE_ATTRIBUTE_DIRECTORY or not dentro(ruta_final(h), raiz):
+            return
+    finally:
+        _cerrar(h)
     try:
         with open(ruta + ":Zone.Identifier", "w", encoding="ascii", newline="\r\n") as f:
             f.write("[ZoneTransfer]\nZoneId=3\n")
