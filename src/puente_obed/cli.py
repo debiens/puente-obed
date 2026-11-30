@@ -50,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     ca.add_argument("ruta", nargs="?", help="Sin ruta: el selector del sistema.")
     m = sub.add_parser("mcp", help="El servidor MCP local (lo arranca tu asistente).")
     m.add_argument("--config", help="La carpeta de configuración (la pone el instalador).")
+    sub.add_parser("espejo", help="El chat de Obed en DeBiens maneja a tu asistente en esta computadora (Ctrl+C sale).")
+    ll = sub.add_parser("llave", help="Guarda (o quita) tu llave de API para el chat de Obed «con tu llave».")
+    ll.add_argument("proveedor", choices=["anthropic", "openai"], help="De quién es la llave.")
+    ll.add_argument("--quitar", action="store_true", help="La quita de esta computadora.")
     a = sub.add_parser("actualizar", help="Vuelve a instalar (esta versión o la que digas) y a registrar.")
     a.add_argument("--ensayo", action="store_true")
     a.add_argument("--version", help="La versión publicada a instalar, como 1.2.3.")
@@ -80,6 +84,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.config:
                 _usar_config(args.config)
             return acciones.cmd_mcp()
+        if args.comando == "espejo":
+            return acciones.cmd_espejo()
+        if args.comando == "llave":
+            return acciones.cmd_llave(args.proveedor, quitar=args.quitar)
         if args.comando == "actualizar":
             return instalar.actualizar(ensayo=args.ensayo, version=args.version)
     except ErrorConfig as e:

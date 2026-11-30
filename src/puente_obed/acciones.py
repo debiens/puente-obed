@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import os
 import platform
 import sys
@@ -238,6 +239,49 @@ def cmd_mcp(entrada=None, salida=None) -> int:
     return 0
 
 
+# ── El chat de Obed en DeBiens ────────────────────────────────────────────────
+
+def cmd_espejo() -> int:
+    """`obed-puente espejo`: el bucle que deja que la ventana de Obed en DeBiens maneje al asistente de aquí."""
+    from puente_obed import espejo
+
+    cfg = cfgmod.leer_config()
+    return espejo.correr_espejo(cfg, llavero.almacen_de(cfg))
+
+
+def cmd_llave(proveedor: str, *, quitar: bool = False, pedir=getpass.getpass, avisar=print) -> int:
+    """`obed-puente llave anthropic|openai [--quitar]`: la llave de API de la persona para la manera «con tu llave».
+    Se pide sin que se vea, nunca se imprime y va al mismo almacén que el vínculo (con su propio nombre)."""
+    if proveedor not in llavero.PROVEEDORES:
+        avisar("Sólo se guardan llaves de anthropic u openai.")
+        return 2
+    nombre = llavero.PROVEEDORES[proveedor][0]
+    cfg = cfgmod.leer_config()
+    almacen = llavero.almacen_de(cfg)
+    try:
+        if quitar:
+            habia = almacen.borrar_llave(proveedor)
+            avisar(f"Listo: quité tu llave de API de {nombre} de esta computadora." if habia else
+                   f"No había ninguna llave de API de {nombre} guardada en esta computadora.")
+            return 0
+        almacen.comprobar()
+        valor = (pedir(f"Pega tu llave de API de {nombre} (no se ve mientras la pegas) y pulsa Enter: ") or "").strip()
+        problema = llavero.problema_de_llave(proveedor, valor)
+        if problema:
+            avisar(f"No la guardé: {problema}")
+            return 1
+        almacen.guardar_llave(proveedor, valor)
+    except llavero.SinLlavero as e:
+        avisar(str(e))
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        avisar("\nNo se guardó nada.")
+        return 1
+    avisar(f"Listo: tu llave de API de {nombre} quedó guardada en {almacen.descripcion}. La usa el chat de Obed cuando "
+           "eliges «con tu llave»; nunca sale de esta computadora hacia DeBiens.")
+    return 0
+
+
 # ── Diagnóstico (lo que la persona le manda a soporte: sin llaves ni datos) ───
 
 def esquema_registrado() -> str:
@@ -280,6 +324,12 @@ def cmd_diagnostico() -> int:
     except llavero.SinLlavero as e:
         print(f"Credencial: {e}")
         return 1
+    for proveedor, (nombre, _) in llavero.PROVEEDORES.items():  # si está o no; NUNCA el valor
+        try:
+            hay = almacen.leer_llave(proveedor) is not None
+            print(f"Llave de API de {nombre}: {'guardada' if hay else 'no guardada'}")
+        except llavero.SinLlavero:
+            print(f"Llave de API de {nombre}: no se pudo revisar el llavero")
     if not cred:
         print("Vínculo: esta computadora no está conectada (botón «Conectar esta computadora» u «obed-puente conectar»).")
         return 0

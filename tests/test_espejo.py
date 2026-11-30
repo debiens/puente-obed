@@ -1,0 +1,799 @@
+"""El chat de Obed en DeBiens (`obed-puente espejo`): de punta a punta con un DeBiens falso y asistentes falsos
+(`tests/asistente_falso.py`), sin red de verdad y sin ningún asistente de verdad."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import tests  # noqa: F401
+from tests.falsos import DeBiensFalso
+from puente_obed import acciones, espejo, lanzador, llavero, oauth
+from puente_obed import config as cfgmod
+from puente_obed import traduccion as tr
+from puente_obed.candado import Candado
+from puente_obed.llavero import AlmacenArchivo, AlmacenMemoria
+from puente_obed.ocultar import OCULTO, Ocultador
+
+FALSO = str(Path(__file__).resolve().parent / "asistente_falso.py")
+LLAVE = "sk-ant-api03-" + "Pr0bAdeLlAvE" * 6
+LLAVE_OPENAI = "sk-proj-" + "0p3nAiPrUeba" * 5
+LLAVE_DEL_PADRE = "sk-ant-api03-" + "N0D3b3P4s4r" * 6
+
+
+def esperar(condicion, tiempo=15.0):
+    limite = time.monotonic() + tiempo
+    while time.monotonic() < limite:
+        v = condicion()
+        if v:
+            return v
+        time.sleep(0.02)
+    raise AssertionError("no pasó a tiempo")
+
+
+class ConEspejo(unittest.TestCase):
+    """Una computadora de prueba: configuración y carpeta en un temporal, PATH sólo con los asistentes falsos,
+    vínculo conectado contra el DeBiens falso y un llavero en memoria."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(os.path.realpath(self.tmp.name))
+        self.conf, self.bin, self.trabajo = base / "conf", base / "bin", base / "trabajo"
+        for d in (self.conf, self.bin, self.trabajo):
+            d.mkdir()
+        self.registro = base / "registro.jsonl"
+        self._env = mock.patch.dict(os.environ, {
+            "PUENTE_OBED_CONFIG": str(self.conf), "PATH": str(self.bin), "FALSO_REGISTRO": str(self.registro),
+            "ANTHROPIC_API_KEY": LLAVE_DEL_PADRE, "OPENAI_API_KEY": "sk-" + "x1" * 20, "CODEX_API_KEY": "sk-" + "y2" * 20})
+        self._env.start()
+        for nombre in ("claude", "codex"):
+            r = self.bin / nombre
+            r.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{FALSO}" {nombre} "$@"\n')
+            r.chmod(0o755)
+        self.db = DeBiensFalso()
+        cfgmod.guardar_config(cfgmod.Config(servidor=self.db.origen, carpeta=str(self.trabajo)))
+        self.cfg = cfgmod.leer_config()
+        self.alm = AlmacenMemoria()
+        oauth.conectar(self.cfg, self.alm, abrir_navegador=self.db.navegador, avisar=lambda t: None, tiempo=10)
+        self.lineas: list[str] = []
+        self.e: espejo.Espejo | None = None
+        self.hilo: threading.Thread | None = None
+        self.codigo: list[int] = []
+
+    def tearDown(self):
+        if self.hilo and self.hilo.is_alive():
+            self.e.salir()
+            self.hilo.join(20)
+        self.db.cerrar()
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def arrancar(self, **k) -> espejo.Espejo:
+        opciones = dict(avisar=self.lineas.append, comando=[sys.executable, "-m", "puente_obed"],
+                        intervalo_lote=0.05, gracia_detener=0.5, espera_apagado=0.2, espera_rechazo=0.2,
+                        tiempo_pedidos=10, cache_llaves=0)
+        opciones.update(k)
+        self.e = espejo.Espejo(self.cfg, self.alm, **opciones)
+        self.hilo = threading.Thread(target=lambda: self.codigo.append(self.e.correr()), daemon=True)
+        self.hilo.start()
+        return self.e
+
+    def parar(self) -> int:
+        self.e.salir()
+        self.hilo.join(20)
+        self.assertFalse(self.hilo.is_alive())
+        return self.codigo[0]
+
+    def registros(self, tipo: str) -> list[dict]:
+        if not self.registro.exists():
+            return []
+        return [r for r in map(json.loads, self.registro.read_text().splitlines()) if r["tipo"] == tipo]
+
+    def textos(self, turno: str) -> list[str]:
+        return [e["texto"] for e in self.db.eventos_de(turno) if e["tipo"] == "texto"]
+
+    def todo_lo_mandado(self) -> str:
+        return json.dumps([self.db.eventos, self.db.permisos_espejo], ensure_ascii=False)
+
+
+class DePuntaAPunta(ConEspejo):
+    def test_un_turno_de_claude(self):
+        self.arrancar()
+        turno, sesion = self.db.dar_turno("hola")
+        fin = self.db.fin_de(turno)
+        evs = self.db.eventos_de(turno)
+        tipos = [e["tipo"] for e in evs]
+        self.assertEqual(tipos[0], "inicio")
+        self.assertEqual(tipos[-1], "fin")
+        self.assertEqual(evs[0], {"tipo": "inicio", "asistente": "claude", "version": "2.1.332",
+                                  "modelo": "claude-falso-1", "sigue": False})
+        # El texto, el paso de DeBiens con su resultado, el plan y la nota del resumen; ToolSearch no sale.
+        self.assertEqual(self.textos(turno), ["Hola, soy el falso.", "Listo."])  # el `result` no se repite
+        h = next(e for e in evs if e["tipo"] == "herramienta")
+        self.assertEqual((h["nombre"], h["descripcion"]), ("mcp__debiens__listar_propiedades",
+                                                           "DeBiens: listar_propiedades"))
+        r = next(e for e in evs if e["tipo"] == "resultado")
+        self.assertEqual((r["id"], r["ok"], r["resumen"]), (h["id"], True, "Torre"))
+        self.assertEqual([e for e in evs if e["tipo"] == "plan"][0]["pasos"],
+                         [{"texto": "Leer", "estado": "hecho"}, {"texto": "Escribiendo", "estado": "en_curso"}])
+        self.assertEqual(sum(1 for e in evs if e["tipo"] == "herramienta"), 1)
+        self.assertIn(tr.NOTA_COMPACTO, [e["texto"] for e in evs if e["tipo"] == "nota"])
+        self.assertEqual(fin, {"tipo": "fin", "estado": "terminado", "mensaje": None, "segundos": 1.2, "rondas": 2,
+                               "tokens_entrada": 115, "tokens_salida": 20, "costo_usd": 0.01})
+        self.assertEqual(self.db.errores_espejo, [])
+        # DeBiens supo que corría.
+        self.assertTrue(any(turno in c["corriendo"] for c in self.db.cuerpos_pedidos))
+        # Cómo se lanzó: banderas, carpeta, sin el texto en los argumentos, y el texto por la entrada.
+        arranque = self.registros("arranque")[0]
+        self.assertEqual(arranque["cwd"], str(self.trabajo))
+        argv = arranque["argv"]
+        mcp = str(self.conf / "espejo-mcp.json")
+        self.assertEqual(argv, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                                "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits",
+                                "--allowedTools", "mcp__debiens", "--mcp-config", mcp, "--strict-mcp-config"])
+        self.assertFalse(any("hola" in a for a in argv))
+        primera = json.loads(self.registros("entrada")[0]["linea"])
+        self.assertEqual(primera, {"type": "user", "message": {"role": "user", "content": "hola"}})
+        # El archivo del MCP: sólo el «debiens» del puente, 0600.
+        datos = json.loads(Path(mcp).read_text())
+        self.assertEqual(datos, {"mcpServers": {"debiens": {
+            "command": sys.executable, "args": ["-m", "puente_obed", "mcp", "--config", str(self.conf)]}}})
+        self.assertEqual(stat.S_IMODE(os.stat(mcp).st_mode), 0o600)
+        # Lo que se ve en la terminal.
+        self.assertIn("▶ Pedido: «hola»", self.lineas)
+        self.assertIn("■ Terminado", self.lineas)
+        self.assertTrue(any(x.startswith("Conectado con DeBiens.") for x in self.lineas))
+        # Al salir: la última llamada dice `saliendo`.
+        self.assertEqual(self.parar(), 0)
+        self.assertTrue(self.db.cuerpos_pedidos[-1]["saliendo"])
+        self.assertEqual(self.db.cuerpos_pedidos[0]["version"], "0.2.0")
+        self.assertEqual(self.db.cuerpos_pedidos[0]["asistentes"], ["claude", "codex"])
+        self.assertTrue(self.db.cuerpos_pedidos[0]["carpeta"])
+
+    def test_el_mcp_que_no_conecta_se_dice(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("sinmcp")
+        self.db.fin_de(turno)
+        notas = [e["texto"] for e in self.db.eventos_de(turno) if e["tipo"] == "nota"]
+        self.assertIn(tr.NOTA_MCP.format("failed"), notas)
+
+    def test_otro_control_se_contesta_con_error(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("otro_control")
+        self.db.fin_de(turno)
+        self.assertIn("otro:error", self.textos(turno))
+
+    def test_un_turno_que_llega_dos_veces_corre_una(self):
+        self.arrancar()
+        turno, sesion = self.db.dar_turno("hola")
+        self.db.fin_de(turno)
+        self.db.dar_turno("hola", sesion=sesion, turno=turno)
+        time.sleep(1.0)
+        self.assertEqual(len(self.registros("arranque")), 1)
+
+
+class Permisos(ConEspejo):
+    def _permiso(self):
+        pid, p = self.db.permiso_nuevo()
+        p["visto"] = True
+        return pid, p
+
+    def test_permitido(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("permiso")
+        pid, p = self._permiso()
+        entrada = {"command": "ls -la", "description": "Listar"}
+        self.assertEqual(p["herramienta"], "Bash")
+        self.assertEqual(p["descripcion"], "Correr: ls -la")
+        self.assertEqual(p["detalle"], 'ls -la\n\ndescription: "Listar"')
+        self.assertEqual(p["motivo"], "Comando fuera de la lista")
+        canon = json.dumps({"herramienta": "Bash", "entrada": entrada}, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+        self.assertEqual(p["huella"], hashlib.sha256(canon.encode()).hexdigest())
+        # El puente lo pone en `esperando` hasta que llega su decisión.
+        self.db.esperar(lambda: any(pid in c["esperando"] for c in self.db.cuerpos_pedidos))
+        self.db.decidir(pid, "permitir")
+        self.db.fin_de(turno)
+        self.assertIn("permitido:igual", self.textos(turno))  # el input original, sin tocar
+        self.assertIn("  Permitido.", self.lineas)
+
+    def test_negado(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("permiso")
+        pid, _ = self._permiso()
+        self.db.esperar(lambda: any(pid in c["esperando"] for c in self.db.cuerpos_pedidos))
+        self.db.decidir(pid, "negar")
+        self.db.fin_de(turno)
+        self.assertIn("negado:" + espejo.NEGAR["pantalla"], self.textos(turno))
+
+    def test_siempre_al_instante(self):
+        self.db.siempre.add("Bash")
+        self.arrancar()
+        turno, _ = self.db.dar_turno("permiso")
+        self.db.fin_de(turno)
+        self.assertIn("permitido:igual", self.textos(turno))
+        pid = next(iter(self.db.permisos_espejo))
+        self.assertFalse(any(pid in c["esperando"] for c in self.db.cuerpos_pedidos))
+
+    def test_sin_respuesta_se_niega(self):
+        self.arrancar(espera_permiso=0.6)
+        turno, _ = self.db.dar_turno("permiso")
+        self.db.fin_de(turno)
+        self.assertIn("negado:" + espejo.NEGAR["sin_respuesta"], self.textos(turno))
+
+    def test_demasiado_largo_se_niega_sin_preguntar(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("largo")
+        self.db.fin_de(turno)
+        self.assertIn("negado:" + espejo.NEGAR["largo"], self.textos(turno))
+        self.assertEqual(self.db.permisos_espejo, {})
+
+    def test_detener_con_un_permiso_esperando(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("permiso")
+        self._permiso()
+        self.db.pedir_detener(turno)
+        fin = self.db.fin_de(turno)
+        self.assertEqual(fin["estado"], "detenido")
+        self.assertIn("negado:" + espejo.NEGAR["detenido"], self.textos(turno))
+
+
+class Detener(ConEspejo):
+    def test_detener_a_media_respuesta(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("lento")
+        self.db.esperar(lambda: "empiezo" in self.textos(turno))
+        self.db.pedir_detener(turno)
+        fin = self.db.fin_de(turno)
+        self.assertEqual(fin["estado"], "detenido")
+        entradas = [json.loads(r["linea"]) for r in self.registros("entrada")]
+        self.assertTrue(any(x.get("type") == "control_request" and x["request"] == {"subtype": "interrupt"}
+                            for x in entradas))
+        self.assertIn("■ Detenido", self.lineas)
+
+    def test_si_no_obedece_se_mata_el_arbol(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("terco")
+        self.db.esperar(lambda: "no me paro" in self.textos(turno))
+        nieto = esperar(lambda: self.registros("nieto"))[0]["nieto"]
+        padre = self.registros("arranque")[0]["pid"]
+        t0 = time.monotonic()
+        self.db.pedir_detener(turno)
+        fin = self.db.fin_de(turno)
+        self.assertEqual(fin["estado"], "detenido")
+        self.assertLess(time.monotonic() - t0, 10)
+        for pid in (padre, nieto):
+            esperar(lambda: _muerto(pid), 10)
+
+    def test_olvidar(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("lento")
+        self.db.esperar(lambda: "empiezo" in self.textos(turno))
+        padre = self.registros("arranque")[0]["pid"]
+        n = len(self.db.eventos_de(turno))
+        self.db.pedir_olvidar(turno)
+        esperar(lambda: _muerto(padre), 10)
+        self.db.esperar(lambda: self.db.cuerpos_pedidos and turno not in self.db.cuerpos_pedidos[-1]["corriendo"])
+        time.sleep(0.5)
+        self.assertEqual(len(self.db.eventos_de(turno)), n)  # nada más: ni su fin
+        self.assertNotIn("fin", [e["tipo"] for e in self.db.eventos_de(turno)])
+
+    def test_turno_cerrado_por_debiens(self):
+        # DeBiens ya no acepta el turno (409 turno_cerrado) mientras el asistente corre: se para y no se manda nada.
+        self.arrancar()
+        turno = "00000000-0000-4000-8000-0000000000cc"
+        self.db.cerrados.add(turno)
+        self.db.dar_turno("lento", turno=turno)
+        padre = esperar(lambda: self.registros("arranque"))[0]["pid"]
+        esperar(lambda: _muerto(padre), 10)
+        esperar(lambda: turno not in self.e.turnos, 10)
+        self.assertEqual(self.db.eventos_de(turno), [])
+        self.assertEqual(self.db.errores_espejo, [])
+
+    def test_sin_poder_entregar_se_detiene(self):
+        # Si DeBiens no recibe lo que hace el asistente, la persona no lo ve ni lo puede detener: se detiene.
+        self.db.eventos_503 = True
+        self.arrancar(tope_sin_entregar=0.5)
+        turno, _ = self.db.dar_turno("lento")
+        padre = esperar(lambda: self.registros("arranque"))[0]["pid"]
+        esperar(lambda: _muerto(padre), 15)
+        self.db.eventos_503 = False
+        fin = self.db.fin_de(turno, 20)
+        self.assertEqual((fin["estado"], fin["mensaje"]), ("detenido", espejo.SIN_ENTREGAR))
+
+    def test_ctrl_c_detiene_y_avisa(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("lento")
+        self.db.esperar(lambda: "empiezo" in self.textos(turno))
+        self.assertEqual(self.parar(), 0)
+        fin = self.db.fin_de(turno, 1)
+        self.assertEqual((fin["estado"], fin["mensaje"]), ("detenido", espejo.SALIDA))
+        self.assertTrue(self.db.cuerpos_pedidos[-1]["saliendo"])
+        self.assertEqual(self.db.cuerpos_pedidos[-1]["corriendo"], [])
+
+
+class Conversacion(ConEspejo):
+    def test_sigue_y_empieza_otra_si_cambia_la_carpeta(self):
+        self.arrancar()
+        t1, sesion = self.db.dar_turno("hola")
+        self.db.fin_de(t1)
+        sid = json.loads((self.conf / "espejo-sesiones.json").read_text())[sesion]["id"]
+        t2, _ = self.db.dar_turno("hola otra vez", sesion=sesion)
+        self.db.fin_de(t2)
+        argv = self.registros("arranque")[1]["argv"]
+        self.assertEqual(argv[-2:], ["--resume", sid])
+        self.assertTrue(self.db.eventos_de(t2)[0]["sigue"])
+        # Cambia la carpeta: conversación nueva del asistente, y se dice.
+        otra = self.trabajo.parent / "otra"
+        otra.mkdir()
+        cfgmod.guardar_config(cfgmod.Config(servidor=self.db.origen, carpeta=str(otra)))
+        t3, _ = self.db.dar_turno("y ahora", sesion=sesion)
+        self.db.fin_de(t3)
+        arranque = self.registros("arranque")[2]
+        self.assertNotIn("--resume", arranque["argv"])
+        self.assertEqual(arranque["cwd"], str(otra))
+        evs = self.db.eventos_de(t3)
+        self.assertFalse(evs[0]["sigue"])
+        self.assertEqual(evs[1], {"tipo": "nota", "texto": "Tu asistente empieza sin recordar lo anterior: cambió "
+                                                           "la carpeta."})
+
+    def test_si_no_encuentra_la_conversacion_empieza_de_cero(self):
+        self.arrancar()
+        t1, sesion = self.db.dar_turno("hola")
+        self.db.fin_de(t1)
+        t2, _ = self.db.dar_turno("falla_resume", sesion=sesion)
+        fin = self.db.fin_de(t2)
+        self.assertEqual(fin["estado"], "terminado")
+        self.assertEqual([("--resume" in r["argv"]) for r in self.registros("arranque")], [False, True, False])
+        notas = [e["texto"] for e in self.db.eventos_de(t2) if e["tipo"] == "nota"]
+        self.assertTrue(any("no encontró la conversación" in n for n in notas))
+        self.assertEqual(sum(1 for e in self.db.eventos_de(t2) if e["tipo"] == "inicio"), 1)
+
+    def test_el_mapa_se_poda_y_no_acepta_basura(self):
+        ruta = self.conf / "espejo-sesiones.json"
+        u = [f"00000000-0000-4000-8000-{i:012d}" for i in range(5)]
+        ruta.write_text(json.dumps({
+            u[0]: {"asistente": "claude", "id": u[1], "carpeta": "/x", "usado": 1},
+            "no-es-uuid": {"asistente": "claude", "id": u[1], "carpeta": "/x", "usado": 1},
+            u[2]: {"asistente": "codex", "id": "con espacios; rm -rf", "carpeta": "/x", "usado": 1}}))
+        m = espejo.MapaSesiones(ruta)
+        self.assertIsNotNone(m.buscar(u[0]))
+        self.assertIsNone(m.buscar(u[2]))
+        with mock.patch.object(espejo.MapaSesiones, "TOPE", 2):
+            m.guardar(u[3], "claude", u[1], "/y")
+            time.sleep(0.01)
+            m.guardar(u[4], "codex", "thread-abc-123", "/y")
+        self.assertEqual(set(json.loads(ruta.read_text())), {u[3], u[4]})  # se fue la más vieja
+        self.assertEqual(stat.S_IMODE(os.stat(ruta).st_mode), 0o600)
+
+
+class Maneras(ConEspejo):
+    def test_suscripcion_sin_llaves_en_el_entorno(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("hola")
+        self.db.fin_de(turno)
+        env = self.registros("arranque")[0]["env"]
+        self.assertEqual({k: env[k] for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")},
+                         {"ANTHROPIC_API_KEY": None, "OPENAI_API_KEY": None, "CODEX_API_KEY": None})
+
+    def test_llave_propia_y_nunca_sale(self):
+        self.alm.guardar_llave("anthropic", LLAVE)
+        self.arrancar()
+        turno, _ = self.db.dar_turno("llave", manera="llave_propia")
+        fin = self.db.fin_de(turno)
+        env = self.registros("arranque")[0]["env"]
+        self.assertEqual(env["ANTHROPIC_API_KEY"], LLAVE)
+        self.assertIsNone(env["OPENAI_API_KEY"])
+        self.assertEqual(self.textos(turno), [f"mi llave es {OCULTO} y el token {OCULTO}"])
+        self.assertEqual(fin["estado"], "error")
+        self.assertIn(f"Fallo de prueba con la llave {OCULTO}", fin["mensaje"])
+        self.assertNotIn(LLAVE, self.todo_lo_mandado())
+        self.assertNotIn(LLAVE, "\n".join(self.lineas))
+        self.assertEqual(self.db.cuerpos_pedidos[0]["llaves_api"], ["anthropic"])
+
+    def test_llave_propia_sin_llave(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("hola", manera="llave_propia")
+        fin = self.db.fin_de(turno)
+        self.assertEqual(fin["mensaje"], "Falta tu llave de API de Anthropic en esta computadora: obed-puente llave "
+                                         "anthropic")
+        self.assertEqual(self.registros("arranque"), [])
+
+    def test_otra_manera_se_niega(self):
+        self.arrancar()
+        turno, _ = self.db.dar_turno("hola", manera="la_de_otro")
+        self.assertEqual(self.db.fin_de(turno)["estado"], "error")
+        self.assertEqual(self.registros("arranque"), [])
+
+
+class Codex(ConEspejo):
+    def test_un_turno_y_seguir(self):
+        self.arrancar()
+        t1, sesion = self.db.dar_turno("hola codex", asistente="codex")
+        fin = self.db.fin_de(t1)
+        evs = self.db.eventos_de(t1)
+        self.assertEqual(evs[0], {"tipo": "inicio", "asistente": "codex", "version": "0.99.0", "modelo": None,
+                                  "sigue": False})
+        self.assertEqual(evs[1], {"tipo": "nota", "texto": espejo.CODEX_SIN_PERMISOS})
+        pasos = [(e["nombre"], e["descripcion"]) for e in evs if e["tipo"] == "herramienta"]
+        self.assertEqual(pasos, [("shell", "Correr: bash -lc ls"), ("apply_patch", "Cambiar archivos: a.txt")])
+        self.assertTrue(all(e["ok"] for e in evs if e["tipo"] == "resultado"))
+        self.assertEqual(self.textos(t1), ["Hecho por Codex"])
+        self.assertEqual([e["pasos"] for e in evs if e["tipo"] == "plan"],
+                         [[{"texto": "Mirar", "estado": "hecho"}, {"texto": "Escribir", "estado": "pendiente"}]])
+        self.assertEqual((fin["estado"], fin["tokens_entrada"], fin["tokens_salida"]), ("terminado", 30, 7))
+        a1 = self.registros("arranque")[0]
+        self.assertEqual(a1["argv"], ["exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check", "-C",
+                                      str(self.trabajo), "-"])
+        self.assertEqual(a1["entrada"], "hola codex")
+        self.assertEqual(a1["env"]["OPENAI_API_KEY"], None)
+        self.assertEqual(a1["env"]["CODEX_API_KEY"], None)
+        hilo = json.loads((self.conf / "espejo-sesiones.json").read_text())[sesion]["id"]
+        t2, _ = self.db.dar_turno("sigue", sesion=sesion, asistente="codex")
+        self.db.fin_de(t2)
+        a2 = self.registros("arranque")[1]
+        self.assertEqual(a2["argv"][-3:], ["resume", hilo, "-"])
+        self.assertTrue(self.db.eventos_de(t2)[0]["sigue"])
+        self.assertNotIn(espejo.CODEX_SIN_PERMISOS, [e.get("texto") for e in self.db.eventos_de(t2)])
+        self.assertEqual(self.db.errores_espejo, [])
+
+    def test_cambiar_de_asistente_empieza_de_cero(self):
+        self.arrancar()
+        t1, sesion = self.db.dar_turno("hola")
+        self.db.fin_de(t1)
+        t2, _ = self.db.dar_turno("hola codex", sesion=sesion, asistente="codex")
+        self.db.fin_de(t2)
+        self.assertIn("Tu asistente empieza sin recordar lo anterior: cambió el asistente.",
+                      [e.get("texto") for e in self.db.eventos_de(t2)])
+
+    def test_llave_propia_de_codex(self):
+        self.alm.guardar_llave("openai", LLAVE_OPENAI)
+        self.arrancar()
+        t1, _ = self.db.dar_turno("hola", asistente="codex", manera="llave_propia")
+        self.db.fin_de(t1)
+        env = self.registros("arranque")[0]["env"]
+        self.assertEqual((env["CODEX_API_KEY"], env["OPENAI_API_KEY"], env["ANTHROPIC_API_KEY"]),
+                         (LLAVE_OPENAI, LLAVE_OPENAI, None))
+
+    def test_falla(self):
+        self.arrancar()
+        t1, _ = self.db.dar_turno("falla", asistente="codex")
+        fin = self.db.fin_de(t1)
+        self.assertEqual(fin["estado"], "error")
+        self.assertTrue(fin["mensaje"].startswith("No pude seguir."))
+
+    def test_detener_codex(self):
+        self.arrancar()
+        t1, _ = self.db.dar_turno("lento", asistente="codex")
+        self.db.esperar(lambda: any(e["tipo"] == "herramienta" for e in self.db.eventos_de(t1)))
+        self.db.pedir_detener(t1)
+        self.assertEqual(self.db.fin_de(t1)["estado"], "detenido")
+
+
+class Errores(ConEspejo):
+    def test_401_renueva_y_sigue(self):
+        self.arrancar()
+        t1, _ = self.db.dar_turno("hola")
+        self.db.fin_de(t1)
+        self.db.accesos.clear()  # DeBiens deja de aceptar el token de acceso: 401 → renovar UNA vez
+        t2, _ = self.db.dar_turno("hola")
+        self.db.fin_de(t2)
+        self.assertEqual(self.db.renovaciones_hechas, 1)
+        self.assertEqual(self.parar(), 0)
+
+    def test_401_sin_remedio_sale(self):
+        self.arrancar()
+        self.db.esperar(lambda: self.db.cuerpos_pedidos)
+        self.db.revocada = True
+        self.db.accesos.clear()
+        self.hilo.join(20)
+        self.assertEqual(self.codigo, [1])
+        self.assertIn("conectar", self.lineas[-1].lower())
+
+    def test_403_sale(self):
+        self.db.espejo_403 = True
+        self.arrancar()
+        self.hilo.join(20)
+        self.assertEqual(self.codigo, [1])
+        self.assertIn("suspendida", self.lineas[-1])
+
+    def test_404_espera_y_avisa_una_vez(self):
+        self.db.espejo_apagado = True
+        self.arrancar()
+        self.db.esperar(lambda: self.db.pedidos_404 >= 3)
+        avisos = [x for x in self.lineas if "todavía no tiene el chat" in x]
+        self.assertEqual(len(avisos), 1)
+        self.db.espejo_apagado = False
+        t1, _ = self.db.dar_turno("hola")
+        self.db.fin_de(t1)
+        self.assertEqual(self.parar(), 0)
+
+    def test_409_dice_el_mensaje_y_espera(self):
+        self.db.espejo_rechazo = (409, {"ok": False, "error": "manera_apagada", "mensaje": "Tu cuenta apagó esto."})
+        self.arrancar()
+        self.db.esperar(lambda: len(self.db.cuerpos_pedidos) >= 3)
+        self.assertEqual(sum(1 for x in self.lineas if "Tu cuenta apagó esto." in x), 1)
+        self.db.espejo_rechazo = None
+        self.assertEqual(self.parar(), 0)
+
+    def test_sin_red_espera_creciente(self):
+        e = espejo.Espejo(self.cfg, self.alm, avisar=self.lineas.append)
+        with mock.patch.object(e.cliente, "post", side_effect=espejo.red.ErrorRed("sin red", sin_enviar=True)):
+            esperas = [e.una_vuelta() for _ in range(7)]
+        self.assertEqual(esperas, [2, 4, 8, 16, 32, 60, 60])
+        self.assertEqual(sum(1 for x in self.lineas if x.startswith("Sin conexión")), 1)
+
+    def test_sin_carpeta(self):
+        cfgmod.guardar_config(cfgmod.Config(servidor=self.db.origen))
+        self.arrancar()
+        t1, _ = self.db.dar_turno("hola")
+        fin = self.db.fin_de(t1)
+        self.assertEqual((fin["estado"], fin["mensaje"]), ("error", espejo.ELIGE_CARPETA))
+        self.assertFalse(self.db.cuerpos_pedidos[-1]["carpeta"])
+        self.assertEqual(self.registros("arranque"), [])
+
+    def test_sin_el_asistente(self):
+        (self.bin / "codex").unlink()
+        self.arrancar()
+        t1, _ = self.db.dar_turno("hola", asistente="codex")
+        self.assertIn("No encontré Codex", self.db.fin_de(t1)["mensaje"])
+        self.assertEqual(self.db.cuerpos_pedidos[0]["asistentes"], ["claude"])
+
+    def test_un_segundo_espejo_se_niega(self):
+        with Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock", esperar=False):
+            salida = io.StringIO()
+            with contextlib.redirect_stdout(salida):
+                codigo = acciones.cmd_espejo()
+        self.assertEqual(codigo, 3)
+        self.assertIn("Ya hay un «obed-puente espejo» abierto", salida.getvalue())
+
+    def test_sin_vinculo_no_arranca(self):
+        avisos = []
+        codigo = espejo.correr_espejo(self.cfg, AlmacenMemoria(), avisar=avisos.append)
+        self.assertEqual(codigo, 1)
+        self.assertIn("no está conectada", avisos[0])
+
+    def test_tope_de_cuatro_pedidos(self):
+        self.arrancar(max_turnos=1)
+        turnos = [self.db.dar_turno("lento")[0] for _ in range(5)]
+        fin5 = self.db.fin_de(turnos[4])
+        self.assertIn("ya tiene 4 pedidos", fin5["mensaje"])
+        self.db.esperar(lambda: any(len(c["corriendo"]) == 4 for c in self.db.cuerpos_pedidos))
+        self.assertTrue(all(len(c["corriendo"]) <= 4 for c in self.db.cuerpos_pedidos))
+        esperar(lambda: self.registros("arranque"))
+        time.sleep(0.5)
+        self.assertEqual(len(self.registros("arranque")), 1)  # uno corre, tres esperan su lugar
+
+
+class Topes(unittest.TestCase):
+    def test_textos_y_bytes(self):
+        oc = Ocultador()
+        n = tr.normalizar({"tipo": "texto", "texto": "a" * 60_000}, oc)
+        self.assertEqual(len(n["texto"]), 50_000)
+        self.assertTrue(n["texto"].endswith(tr.RECORTADO))
+        n = tr.normalizar({"tipo": "texto", "texto": "\U0001F600" * 60_000}, oc)
+        self.assertLessEqual(tr.tam(n), tr.TOPE_EVENTO_BYTES)
+        self.assertTrue(n["texto"].endswith(tr.RECORTADO))
+        n = tr.normalizar({"tipo": "texto", "texto": "\x01" * 40_000}, oc)  # JSON lo escapa a 6 bytes cada uno
+        self.assertLessEqual(tr.tam(n), tr.TOPE_EVENTO_BYTES)
+        n = tr.normalizar({"tipo": "nota", "texto": "x\x00y\ud800z" + "n" * 2000}, oc)
+        self.assertTrue(n["texto"].startswith("xy\ufffdz"))
+        self.assertEqual(len(n["texto"]), 1_000)
+        h = tr.normalizar({"tipo": "herramienta", "id": "i" * 300, "nombre": "Bash", "descripcion": "d" * 999,
+                           "detalle": "x" * 9_999, "extra": 1}, oc)
+        self.assertEqual(set(h), {"tipo", "id", "nombre", "descripcion", "detalle"})
+        self.assertLessEqual(len(h["id"]), 100)
+        self.assertEqual((len(h["descripcion"]), len(h["detalle"])), (300, 4_000))
+        p = tr.normalizar({"tipo": "plan", "pasos": [{"texto": "t" * 999, "estado": "raro"}] * 50}, oc)
+        self.assertEqual(len(p["pasos"]), 30)
+        self.assertEqual(p["pasos"][0], {"texto": "t" * 287 + tr.RECORTADO, "estado": "pendiente"})
+        self.assertIsNone(tr.normalizar({"tipo": "otro"}, oc))
+
+    def test_lotes(self):
+        e = espejo.Espejo(cfgmod.Config(), AlmacenMemoria(), avisar=lambda t: None)
+        t = espejo.Turno(e, "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002",
+                         "claude", "suscripcion", "x")
+        for i in range(100):
+            t.emitir({"tipo": "texto", "texto": f"evento {i}"})
+        for i in range(5):
+            t.emitir({"tipo": "texto", "texto": "\U0001F600" * 49_000})
+        t.emitir(tr.fin_error("fin"))
+        lotes = []
+        ahora = 1000.0
+        while t.pendientes:
+            lote = t.tomar_lote(ahora, 1.5, False)
+            self.assertIsNotNone(lote)
+            lotes.append(lote)
+            self.assertLessEqual(len(lote), espejo.MAX_EVENTOS_LOTE)
+            self.assertLessEqual(tr.tam({"turno": t.id, "lote": lote}), espejo.MAX_BYTES_LOTE)
+            t.entregados(len(lote), ahora)
+            ahora += 0.1
+        self.assertEqual(sum(len(x) for x in lotes), 106)
+        self.assertTrue(t.entregado)
+
+    def test_un_lote_cada_intervalo_salvo_urgente(self):
+        e = espejo.Espejo(cfgmod.Config(), AlmacenMemoria(), avisar=lambda t: None)
+        t = espejo.Turno(e, "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002",
+                         "claude", "suscripcion", "x")
+        t.emitir({"tipo": "inicio", "asistente": "claude", "version": "1.0.0", "modelo": None, "sigue": False})
+        self.assertIsNotNone(t.tomar_lote(10.0, 1.5, False))  # `inicio`: al momento
+        t.entregados(1, 10.0)
+        t.emitir({"tipo": "texto", "texto": "a"})
+        self.assertIsNone(t.tomar_lote(10.5, 1.5, False))      # espera su 1.5 s
+        self.assertIsNotNone(t.tomar_lote(11.6, 1.5, False))
+        t.entregados(1, 11.6)
+        for i in range(30):
+            t.emitir({"tipo": "texto", "texto": str(i)})
+        self.assertIsNotNone(t.tomar_lote(11.7, 1.5, False))  # 30 eventos: al momento
+
+
+class Ocultar(unittest.TestCase):
+    def test_patrones(self):
+        oc = Ocultador()
+        casos = {
+            "sk-ant-api03-abcDEF123_-xyz": True,
+            "sk-proj-" + "a1" * 12: True,
+            "dbo_" + "ab12" * 16: True, "dbr_" + "0f" * 32: True, "dbk_" + "9" * 64: True, "dbn_deadbeef0": True,
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_nature-x": True,
+            "ghp_" + "A1b2" * 9: True, "xoxb-1234-5678-abcdefgh": True, "AKIA" + "ABCDEFGH12345678": True,
+            "a1" * 30: True,
+            "a" * 60: False, "1" * 60: False, "disk-usage-monitoring-service-on-linux": False,
+            "sk-corto": False, "hola mundo": False,
+        }
+        for texto, oculto in casos.items():
+            with self.subTest(texto=texto):
+                r = oc(f"antes {texto} después")
+                self.assertEqual(OCULTO in r, oculto, r)
+                if oculto:
+                    self.assertNotIn(texto, r)
+        pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/=\n-----END OPENSSH PRIVATE KEY-----"
+        self.assertEqual(oc(f"x {pem} y"), f"x {OCULTO} y")
+
+    def test_exactos(self):
+        oc = Ocultador()
+        oc.agregar("mi secreto largo con espacios")
+        oc.agregar("corto")
+        self.assertEqual(oc("dice mi secreto largo con espacios y corto"), f"dice {OCULTO} y corto")
+
+    def test_el_id_que_parece_credencial_cambia_igual_en_los_dos(self):
+        oc = Ocultador()
+        token = "dbo_" + "ab" * 32
+        h = tr.normalizar({"tipo": "herramienta", "id": token, "nombre": "x", "descripcion": "", "detalle": ""}, oc)
+        r = tr.normalizar({"tipo": "resultado", "id": token, "ok": True, "resumen": "", "ms": 1}, oc)
+        self.assertEqual(h["id"], r["id"])
+        self.assertNotIn(token, h["id"])
+
+
+class Pedido(unittest.TestCase):
+    def test_detalle_de_bash_con_todo(self):
+        entrada = {"command": "rm -rf build\nls", "description": "x\ndangerouslyDisableSandbox: false",
+                   "dangerouslyDisableSandbox": True, "timeout": 5000}
+        d = tr.detalle_pedido("Bash", entrada)
+        self.assertEqual(d, 'rm -rf build\nls\n\ndangerouslyDisableSandbox: true\n'
+                            'description: "x\\ndangerouslyDisableSandbox: false"\ntimeout: 5000')
+        self.assertEqual(tr.describir("Bash", entrada), "Correr: rm -rf build … (pide salir del aislamiento)")
+        self.assertEqual(tr.detalle_pedido("Write", {"file_path": "/a", "content": "b"}),
+                         '{\n  "content": "b",\n  "file_path": "/a"\n}')
+
+    def test_descripciones(self):
+        c = "/home/ana/DeBiens"
+        self.assertEqual(tr.describir("Read", {"file_path": c + "/reportes/oct.md", "offset": 10, "limit": 5}, c),
+                         "Leer reportes/oct.md (líneas 10–14)")
+        self.assertEqual(tr.describir("Edit", {"file_path": c + "/a.txt"}, c), "Editar a.txt")
+        self.assertEqual(tr.describir("Write", {"file_path": "/etc/hosts"}, c), "Escribir /etc/hosts")
+        self.assertEqual(tr.describir("WebFetch", {"url": "https://ejemplo.mx/x?y"}), "Leer la página ejemplo.mx")
+        self.assertEqual(tr.describir("WebSearch", {"query": "isr 2026"}), "Buscar en internet «isr 2026»")
+        self.assertEqual(tr.describir("mcp__debiens__saldo_del_mes", {}), "DeBiens: saldo_del_mes")
+        self.assertEqual(tr.describir("mcp__otro__x", {}), "otro: x")
+
+    def test_huella_sin_ocultar(self):
+        a = tr.huella("Bash", {"command": "echo sk-ant-" + "x" * 30})
+        b = tr.huella("Bash", {"command": "echo sk-ant-" + "y" * 30})
+        self.assertNotEqual(a, b)  # la huella es del pedido entero, sin ocultar nada
+        self.assertEqual(tr.huella("Bash", {"b": 1, "a": 2}), tr.huella("Bash", {"a": 2, "b": 1}))
+
+
+class Lanzador(unittest.TestCase):
+    def test_entorno(self):
+        base = {"PATH": "/b", "ANTHROPIC_API_KEY": "a", "OPENAI_API_KEY": "o", "CODEX_API_KEY": "c",
+                "ANTHROPIC_AUTH_TOKEN": "t", "CLAUDE_CODE_OAUTH_TOKEN": "s"}
+        env = lanzador.entorno("claude", "suscripcion", base=base)
+        self.assertEqual(env, {"PATH": "/b", "CLAUDE_CODE_OAUTH_TOKEN": "s"})
+        env = lanzador.entorno("claude", "llave_propia", LLAVE, base=base)
+        self.assertEqual(env, {"PATH": "/b", "ANTHROPIC_API_KEY": LLAVE})
+        env = lanzador.entorno("codex", "llave_propia", LLAVE_OPENAI, base=base)
+        self.assertEqual(env, {"PATH": "/b", "CLAUDE_CODE_OAUTH_TOKEN": "s", "CODEX_API_KEY": LLAVE_OPENAI,
+                               "OPENAI_API_KEY": LLAVE_OPENAI})
+
+    def test_windows_cmd_con_caracteres_peligrosos_no_se_lanza(self):
+        with mock.patch.object(lanzador, "_seguro_en_windows", return_value=False):
+            with self.assertRaises(lanzador.ErrorLanzar):
+                lanzador.Proceso(["/b/claude.cmd", "-C", "C:\\A & B"], cwd="/", env={})
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertFalse(lanzador.seguro(["C:\\npm\\codex.cmd", "exec", "-C", "C:\\Ana & Co\\DeBiens", "-"]))
+            self.assertTrue(lanzador.seguro(["C:\\npm\\codex.exe", "exec", "-C", "C:\\Ana & Co\\DeBiens", "-"]))
+
+    def test_renglon_demasiado_largo(self):
+        with mock.patch.object(lanzador, "TOPE_RENGLON", 100):
+            p = lanzador.Proceso([sys.executable, "-c",
+                                  "import sys; sys.stdout.write('x'*500 + '\\n' + 'bien\\n'); "
+                                  "sys.stderr.write('e'*100000)"], cwd="/", env=dict(os.environ))
+            self.assertEqual(list(p.renglones()), [None, b"bien\n"])
+            p.esperar(5)
+            self.assertEqual(len(p.final_stderr()), lanzador.TOPE_STDERR)
+            p.cerrar()
+
+
+class Llave(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._env = mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": self.tmp.name})
+        self._env.start()
+        self.alm = AlmacenMemoria()
+        self._alm = mock.patch.object(llavero, "almacen_de", return_value=self.alm)
+        self._alm.start()
+
+    def tearDown(self):
+        self._alm.stop()
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def test_guardar_quitar_y_nunca_imprimir(self):
+        dicho = []
+        self.assertEqual(acciones.cmd_llave("anthropic", pedir=lambda p: "  " + LLAVE + "\n", avisar=dicho.append), 0)
+        self.assertEqual(self.alm.leer_llave("anthropic"), LLAVE)
+        self.assertEqual(acciones.cmd_llave("openai", pedir=lambda p: "sk-ant-pero de anthropic con espacios",
+                                            avisar=dicho.append), 1)
+        self.assertEqual(acciones.cmd_llave("openai", pedir=lambda p: "corta", avisar=dicho.append), 1)
+        self.assertEqual(acciones.cmd_llave("anthropic", pedir=lambda p: "sk-" + "a" * 30, avisar=dicho.append), 1)
+        self.assertIsNone(self.alm.leer_llave("openai"))
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            acciones.cmd_diagnostico()
+        self.assertIn("Llave de API de Anthropic: guardada", salida.getvalue())
+        self.assertIn("Llave de API de OpenAI: no guardada", salida.getvalue())
+        self.assertEqual(acciones.cmd_llave("anthropic", quitar=True, avisar=dicho.append), 0)
+        self.assertIsNone(self.alm.leer_llave("anthropic"))
+        todo = "\n".join(dicho) + salida.getvalue()
+        self.assertNotIn(LLAVE, todo)
+        self.assertNotIn(LLAVE[:20], todo)
+
+    def test_en_archivo_aparte_del_vinculo(self):
+        a = AlmacenArchivo(Path(self.tmp.name))
+        a.guardar("https://x", {"client_id": "c" * 16, "refresh_token": "r" * 16, "access_token": "a" * 16,
+                                "access_expira": 1})
+        a.guardar_llave("anthropic", LLAVE)
+        self.assertEqual(a.leer_llave("anthropic"), LLAVE)
+        self.assertIsNotNone(a.leer("https://x"))
+        self.assertNotIn(LLAVE, a.ruta.read_text())
+        self.assertEqual(stat.S_IMODE(os.stat(a.ruta_llaves).st_mode), 0o600)
+        self.assertTrue(a.borrar_llave("anthropic"))
+        self.assertFalse(a.ruta_llaves.exists())
+        self.assertIsNotNone(a.leer("https://x"))
+
+
+def _muerto(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(")")[-1].split()[0] == "Z"  # zombi: ya no corre
+    except FileNotFoundError:
+        return True
+    except OSError:
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+
+
+if __name__ == "__main__":
+    unittest.main()

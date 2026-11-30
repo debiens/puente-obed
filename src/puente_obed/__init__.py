@@ -7,9 +7,9 @@ Qué hace, en corto:
   · guarda el vínculo en el llavero del sistema.
 """
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
-# De dónde se instala: la ETIQUETA de una versión publicada (`v0.1.0`), nunca lo último de una rama. Los instaladores
+# De dónde se instala: la ETIQUETA de una versión publicada (`v0.2.0`), nunca lo último de una rama. Los instaladores
 # llevan la misma versión fija. Respaldo, sólo si un día hiciera falta y a mano:
 #   https://github.com/debiens/puente-obed/archive/refs/heads/main.zip
 URL_REPO = "https://github.com/debiens/puente-obed"

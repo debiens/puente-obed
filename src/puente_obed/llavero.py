@@ -23,9 +23,33 @@ from pathlib import Path
 from puente_obed import config as cfgmod
 
 SERVICIO = "DeBiens Puente de Obed"
+# Las llaves de API de la persona (para el chat de Obed «con tu llave») van en el MISMO almacén que el vínculo, pero con
+# su propio nombre: otro servicio en el llavero del sistema y otro archivo en la carpeta de configuración. Así nunca
+# se pisan con el vínculo (que se renueva con candado entre procesos) ni se confunden con él.
+SERVICIO_LLAVES = "DeBiens Puente de Obed - llaves de API"
+ARCHIVO_LLAVES = "llaves-api.json"
+PROVEEDORES = {"anthropic": ("Anthropic", "sk-ant-"), "openai": ("OpenAI", "sk-")}
 
 # Lo que se acepta como token o como id de cliente (también protege las cabeceras: nada de saltos de línea).
 _TOKEN = re.compile(r"[A-Za-z0-9._~\-]{16,512}")
+# Una llave de API: ASCII visible, sin espacios ni saltos (va a una variable de entorno), de 20 a 300.
+_LLAVE = re.compile(r"[\x21-\x7e]{20,300}")
+
+
+def problema_de_llave(proveedor: str, valor: object) -> str | None:
+    """None si la llave parece buena; si no, el porqué, en español. Comprobación LIGERA: no se llama a nadie."""
+    if proveedor not in PROVEEDORES:
+        return "Sólo se guardan llaves de anthropic u openai."
+    nombre, prefijo = PROVEEDORES[proveedor]
+    if not isinstance(valor, str) or not valor:
+        return "No escribiste ninguna llave."
+    if any(c.isspace() for c in valor):
+        return "La llave no puede llevar espacios ni saltos de línea."
+    if not _LLAVE.fullmatch(valor):
+        return "La llave tiene que medir entre 20 y 300 caracteres, sin acentos ni símbolos raros."
+    if not valor.startswith(prefijo):
+        return f"Una llave de API de {nombre} empieza con «{prefijo}»."
+    return None
 
 
 class SinLlavero(RuntimeError):
@@ -60,12 +84,29 @@ class Almacen:
     def comprobar(self) -> None:
         """Lanza `SinLlavero` si no se puede usar."""
 
+    # Las llaves de API de la persona (no son del vínculo): `proveedor` es «anthropic» u «openai».
+    def leer_llave(self, proveedor: str) -> str | None:
+        raise NotImplementedError
+
+    def guardar_llave(self, proveedor: str, valor: str) -> None:
+        raise NotImplementedError
+
+    def borrar_llave(self, proveedor: str) -> bool:
+        """True si había una."""
+        raise NotImplementedError
+
+
+def _llave_o_nada(proveedor: str, valor: object) -> str | None:
+    """Al LEER también se comprueba: una llave mal formada (editada a mano) no llega al entorno del asistente."""
+    return valor if isinstance(valor, str) and problema_de_llave(proveedor, valor) is None else None
+
 
 class AlmacenMemoria(Almacen):
     descripcion = "memoria (pruebas)"
 
     def __init__(self) -> None:
         self.datos: dict[str, dict] = {}
+        self.llaves: dict[str, str] = {}
 
     def leer(self, origen: str) -> dict | None:
         c = self.datos.get(origen)
@@ -76,6 +117,15 @@ class AlmacenMemoria(Almacen):
 
     def borrar(self, origen: str) -> None:
         self.datos.pop(origen, None)
+
+    def leer_llave(self, proveedor: str) -> str | None:
+        return _llave_o_nada(proveedor, self.llaves.get(proveedor))
+
+    def guardar_llave(self, proveedor: str, valor: str) -> None:
+        self.llaves[proveedor] = valor
+
+    def borrar_llave(self, proveedor: str) -> bool:
+        return self.llaves.pop(proveedor, None) is not None
 
 
 def preparar_dbus(entorno: dict | None = None) -> None:
@@ -148,6 +198,30 @@ class AlmacenLlavero(Almacen):
         except Exception:
             pass
 
+    def leer_llave(self, proveedor: str) -> str | None:
+        kr = self._keyring()
+        try:
+            valor = kr.get_password(SERVICIO_LLAVES, proveedor)
+        except Exception as e:  # sin el detalle: podría traer datos
+            raise SinLlavero(f"No pude leer el llavero del sistema ({type(e).__name__}).") from None
+        return _llave_o_nada(proveedor, valor)
+
+    def guardar_llave(self, proveedor: str, valor: str) -> None:
+        kr = self._keyring()
+        try:
+            kr.set_password(SERVICIO_LLAVES, proveedor, valor)
+        except Exception as e:
+            raise SinLlavero(f"No pude guardar en el llavero del sistema ({type(e).__name__}).") from None
+
+    def borrar_llave(self, proveedor: str) -> bool:
+        kr = self._keyring()
+        try:
+            habia = kr.get_password(SERVICIO_LLAVES, proveedor) is not None
+            kr.delete_password(SERVICIO_LLAVES, proveedor)
+            return habia
+        except Exception:
+            return False
+
 
 class AlmacenArchivo(Almacen):
     """Un archivo 0600 en la carpeta de configuración. Sólo con `--guardar-en-archivo`."""
@@ -161,8 +235,12 @@ class AlmacenArchivo(Almacen):
     def ruta(self) -> Path:
         return self.carpeta / "credencial.json"
 
-    def _todo(self) -> dict:
-        r = self.ruta
+    @property
+    def ruta_llaves(self) -> Path:
+        return self.carpeta / ARCHIVO_LLAVES
+
+    def _todo(self, r: Path | None = None) -> dict:
+        r = r or self.ruta
         try:
             st = os.lstat(r)
         except FileNotFoundError:
@@ -205,6 +283,33 @@ class AlmacenArchivo(Almacen):
                     os.unlink(self.ruta)
                 except FileNotFoundError:
                     pass
+
+    def leer_llave(self, proveedor: str) -> str | None:
+        return _llave_o_nada(proveedor, self._todo(self.ruta_llaves).get(proveedor))
+
+    def guardar_llave(self, proveedor: str, valor: str) -> None:
+        self.carpeta.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(self.carpeta, 0o700)
+            except OSError:
+                pass
+        d = self._todo(self.ruta_llaves)
+        d[proveedor] = valor
+        cfgmod.escribir_atomico(self.ruta_llaves, json.dumps(d, separators=(",", ":")).encode("utf-8"), 0o600)
+
+    def borrar_llave(self, proveedor: str) -> bool:
+        d = self._todo(self.ruta_llaves)
+        if d.pop(proveedor, None) is None:
+            return False
+        if d:
+            cfgmod.escribir_atomico(self.ruta_llaves, json.dumps(d, separators=(",", ":")).encode("utf-8"), 0o600)
+        else:
+            try:
+                os.unlink(self.ruta_llaves)
+            except FileNotFoundError:
+                pass
+        return True
 
 
 def almacen_de(cfg: cfgmod.Config) -> Almacen:

@@ -1,0 +1,1085 @@
+"""`obed-puente espejo`: el chat de Obed DENTRO de DeBiens maneja al asistente de terminal de esta computadora.
+
+La persona escribe en la ventana de Obed en DeBiens; DeBiens guarda el pedido; este bucle lo toma por una conexión
+larga SALIENTE (DeBiens nunca llama a la computadora), lanza el asistente de la persona sin modificarlo (Claude Code;
+Codex como segundo) en la carpeta de trabajo, y devuelve lo que va haciendo: texto, pasos, resultados, plan y fin. Lo
+que el asistente pide permiso para hacer lo contesta la persona en DeBiens (Permitir / Siempre en este chat / No; sin
+respuesta en 15 minutos, se niega). Detener = Esc. Cada chat de DeBiens sigue la misma conversación del asistente.
+
+El protocolo (rutas, cuerpos, topes) es el «espejo B» v1: `POST /api/obed/espejo/pedidos` (la espera larga),
+`/eventos` (los lotes de un turno) y `/permisos` (lo que pide el asistente).
+
+Lo que nunca sale de la computadora: la sesión del asistente, su llave de API y los tokens del vínculo. Todo texto que
+sale pasa antes por `ocultar.py` (§4).
+
+Los hilos: el principal sólo espera Ctrl+C (en Windows una llamada de red no se interrumpe con Ctrl+C); uno hace la
+espera larga y reparte; el «cartero» manda los lotes; cada turno corre en el suyo (dos a la vez como mucho) y cada
+permiso espera en el suyo.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Callable
+
+from puente_obed import VERSION, asistentes
+from puente_obed import config as cfgmod
+from puente_obed import lanzador as lz
+from puente_obed import llavero, oauth, red
+from puente_obed import traduccion as tr
+from puente_obed.candado import Candado, CandadoOcupado
+from puente_obed.carpeta import ErrorCarpeta, comprobar_raiz_guardada
+from puente_obed.ocultar import Ocultador
+
+# El protocolo.
+RUTA_PEDIDOS = "/api/obed/espejo/pedidos"
+RUTA_EVENTOS = "/api/obed/espejo/eventos"
+RUTA_PERMISOS = "/api/obed/espejo/permisos"
+ASISTENTES = ("claude", "codex")
+MANERAS = ("suscripcion", "llave_propia")
+DECISIONES = ("permitir", "siempre", "negar")
+MOTIVOS = ("pantalla", "siempre", "sin_respuesta", "detenido")
+MAX_EVENTOS_LOTE = 40
+MAX_BYTES_LOTE = 200_000
+URGENTE_EVENTOS = 30
+MAX_ACEPTADOS = 4      # `corriendo` ≤ 4: los que corren y los que esperan su lugar
+MAX_ESPERANDO = 20     # `esperando` ≤ 20
+TOPE_PEDIDO = 8_000
+TOPE_DETALLE_PERMISO = 20_000
+MAX_PENDIENTES = 2_000  # eventos sin poder entregar: más que esto, se detiene al asistente (no crece sin fin)
+
+ELIGE_CARPETA = "Elige la carpeta de trabajo: obed-puente carpeta"
+VUELVE_A_CONECTAR = ("DeBiens ya no reconoce esta computadora: vuelve a conectar esta computadora (botón «Conectar "
+                     "esta computadora» en DeBiens u «obed-puente conectar»).")
+SALIDA = "Se cerró el Puente de Obed en esta computadora."
+SIN_ENTREGAR = "Se perdió la conexión con DeBiens y no podías ver ni detener a tu asistente: lo detuve."
+CODEX_SIN_PERMISOS = ("Con Codex no hay botones de permiso: trabaja sin preguntarte, pero sólo puede cambiar archivos "
+                      "dentro de tu carpeta de trabajo (sus comandos corren en su caja de arena).")
+EMPIEZA_DE_CERO = "Tu asistente empieza sin recordar lo anterior: {}."
+NEGAR = {
+    "pantalla": "La persona no lo permitió desde DeBiens.",
+    "sin_respuesta": "Nadie contestó este permiso en DeBiens en 15 minutos: se negó.",
+    "detenido": "La persona detuvo el pedido.",
+    "largo": "El pedido es demasiado largo para enseñarlo entero en DeBiens: se negó sin preguntar.",
+    "demasiados": "Hay demasiados permisos esperando respuesta en DeBiens: se negó.",
+    "error": "DeBiens no pudo preguntarle a la persona: se negó.",
+    "raro": "El pedido de permiso no se entiende: se negó.",
+}
+
+
+class Desconectado(RuntimeError):
+    """DeBiens no acepta más a esta computadora (vínculo perdido, 401 tras renovar, 403): el espejo se cierra."""
+
+
+# ── Hablar con DeBiens ───────────────────────────────────────────────────────
+
+class ClienteEspejo:
+    """Las tres rutas, con el token del vínculo en la cabecera. Un 401 renueva UNA vez y reintenta (como
+    `remoto.Remoto.llamar`); nunca se sigue una redirección (`red.py`); ningún error enseña el token."""
+
+    def __init__(self, sesion: oauth.Sesion, oc: Ocultador) -> None:
+        self.sesion = sesion
+        self.oc = oc
+        self._cerrojo = threading.Lock()
+        self._tok: str | None = None
+        self._vence = 0.0
+
+    def _token(self, rechazado: str | None = None) -> str:
+        with self._cerrojo:
+            if rechazado is None and self._tok and time.time() < self._vence - 90:
+                return self._tok
+            try:
+                tok = self.sesion.acceso(rechazado=rechazado)
+                c = self.sesion.credencial() or {}
+            except (oauth.SinVinculo, oauth.VinculoPerdido, llavero.SinLlavero) as e:
+                raise Desconectado(str(e)) from None
+            self.oc.agregar(tok)
+            self.oc.agregar(c.get("refresh_token"))
+            self.oc.agregar(c.get("access_token"))
+            self._tok = tok
+            vence = c.get("access_expira") if c.get("access_token") == tok else None
+            self._vence = float(vence) if isinstance(vence, (int, float)) else time.time() + 300
+            return tok
+
+    def post(self, ruta: str, cuerpo: dict, *, tiempo: float = 30.0) -> tuple[int, object]:
+        """(estado, JSON). Lanza `Desconectado` (fatal) o `red.ErrorRed` / `oauth.ErrorVinculo` (pasajeros)."""
+        url = f"{self.sesion.origen}{ruta}"
+        datos = json.dumps(cuerpo, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        tok = self._token()
+        r = self._mandar(url, datos, tok, tiempo)
+        if r.estado == 401:
+            tok = self._token(rechazado=tok)
+            r = self._mandar(url, datos, tok, tiempo)
+            if r.estado == 401:
+                raise Desconectado(VUELVE_A_CONECTAR)
+        d = r.json()
+        if r.estado == 403:
+            msg = d.get("mensaje") or d.get("error") if isinstance(d, dict) else None
+            raise Desconectado("DeBiens tiene suspendida esta conexión" + (f": {tr.para_terminal(msg, 300)}"
+                                                                          if msg else "."))
+        return r.estado, d
+
+    @staticmethod
+    def _mandar(url: str, datos: bytes, tok: str, tiempo: float) -> red.Respuesta:
+        return red.peticion("POST", url, datos=datos, tiempo=tiempo, cabeceras={
+            "Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"})
+
+
+# ── Seguir la conversación: chat de DeBiens → conversación del asistente (sólo en esta computadora) ──────────
+
+class MapaSesiones:
+    """`espejo-sesiones.json` en la carpeta de configuración: {sesión de DeBiens: {asistente, id, carpeta, usado}}.
+    DeBiens no guarda el id del asistente: vive aquí, 500 entradas como mucho (se podan las más viejas)."""
+
+    TOPE = 500
+
+    def __init__(self, ruta: Path) -> None:
+        self.ruta = Path(ruta)
+        self._cerrojo = threading.Lock()
+        self._datos = self._leer()
+
+    def _leer(self) -> dict:
+        try:
+            if self.ruta.is_symlink():
+                return {}
+            d = json.loads(self.ruta.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+            return {}
+        if not isinstance(d, dict):
+            return {}
+        out = {}
+        for k, v in d.items():
+            if (tr.es_uuid(k) and isinstance(v, dict) and v.get("asistente") in ASISTENTES
+                    and tr.id_valido(v["asistente"], v.get("id")) and isinstance(v.get("carpeta"), str)
+                    and isinstance(v.get("usado"), (int, float))):
+                out[k] = {"asistente": v["asistente"], "id": v["id"], "carpeta": v["carpeta"], "usado": v["usado"]}
+        return out
+
+    def buscar(self, sesion: str) -> dict | None:
+        with self._cerrojo:
+            v = self._datos.get(sesion)
+            return dict(v) if v else None
+
+    def guardar(self, sesion: str, asistente: str, ident: str, carpeta: str) -> None:
+        if not tr.id_valido(asistente, ident):
+            return
+        with self._cerrojo:
+            self._datos[sesion] = {"asistente": asistente, "id": ident, "carpeta": carpeta, "usado": time.time()}
+            if len(self._datos) > self.TOPE:
+                viejas = sorted(self._datos, key=lambda k: self._datos[k]["usado"])[:len(self._datos) - self.TOPE]
+                for k in viejas:
+                    del self._datos[k]
+            self._escribir()
+
+    def quitar(self, sesion: str) -> None:
+        with self._cerrojo:
+            if self._datos.pop(sesion, None) is not None:
+                self._escribir()
+
+    def _escribir(self) -> None:
+        try:
+            self.ruta.parent.mkdir(parents=True, exist_ok=True)
+            cfgmod.escribir_atomico(self.ruta, json.dumps(self._datos, ensure_ascii=False).encode("utf-8"), 0o600)
+        except OSError:
+            pass  # sin el mapa, el siguiente pedido empieza de cero; no tumba el turno
+
+
+def _misma_carpeta(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def vista(texto: str, oc: Callable[[str], str], n: int = 60) -> str:
+    """Lo que se enseña en la terminal de un pedido: las primeras `n` letras, sin credenciales ni controles."""
+    t = tr.para_terminal(oc(texto), 10_000)
+    return t if len(t) <= n else t[:n] + "…"
+
+
+# ── Un permiso que espera ────────────────────────────────────────────────────
+
+class Permiso:
+    def __init__(self, ident: str, turno: "Turno") -> None:
+        self.id = ident
+        self.turno = turno
+        self.evento = threading.Event()
+        self.decision = "negar"
+        self.motivo = "sin_respuesta"
+
+    def resolver(self, decision: str, motivo: str) -> None:
+        if not self.evento.is_set():
+            self.decision = decision if decision in DECISIONES else "negar"
+            self.motivo = motivo
+            self.evento.set()
+
+
+# ── Un turno ─────────────────────────────────────────────────────────────────
+
+class Turno:
+    def __init__(self, espejo: "Espejo", ident: str, sesion: str, asistente: str, manera: str, texto: str) -> None:
+        self.e = espejo
+        self.id = ident
+        self.sesion = sesion
+        self.asistente = asistente
+        self.manera = manera
+        self.texto = texto
+        self.cerrojo = threading.Lock()
+        self.pendientes: list[dict] = []
+        self._notas_previas: list[dict] = []
+        self.inicio_enviado = False
+        self.fin_encolado = False
+        self.entregado = False
+        self.cerrado = False      # olvidado o «turno_cerrado»: no se manda nada más
+        self.rechazado = False    # no se aceptó (no cuenta en `corriendo`)
+        self.detenido = False
+        self.mensaje_detenido: str | None = None
+        self.terminado = False
+        self.proc: lz.Proceso | None = None
+        self.hilo: threading.Thread | None = None
+        self.permisos: set[str] = set()
+        self.carpeta: str | None = None
+        self.t0 = time.monotonic()
+        # Del cartero.
+        self.urgente = False
+        self.ultimo_envio = 0.0
+        self.reintento_en = 0.0
+        self.fallos = 0
+        self.sin_entregar_desde: float | None = None
+
+    # Los eventos.
+    def emitir(self, ev: dict) -> None:
+        n = tr.normalizar(ev, self.e.oc)
+        if n is None or (n["tipo"] == "texto" and not n["texto"]):
+            return
+        with self.cerrojo:
+            if self.cerrado or self.fin_encolado:
+                return
+            if n["tipo"] == "nota" and not self.inicio_enviado:
+                self._notas_previas.append(n)  # las notas van después del `inicio`
+                return
+            if n["tipo"] == "inicio":
+                if self.inicio_enviado:
+                    return
+                self.inicio_enviado = True
+                self.pendientes.append(n)
+                self.pendientes += self._notas_previas
+                self._notas_previas = []
+                self.urgente = True
+            elif n["tipo"] == "fin":
+                self.pendientes += self._notas_previas
+                self._notas_previas = []
+                self.pendientes.append(n)
+                self.fin_encolado = True
+                self.urgente = True
+            else:
+                self.pendientes.append(n)
+            if len(self.pendientes) >= URGENTE_EVENTOS:
+                self.urgente = True
+        self.e.avisar_cartero()
+        if n["tipo"] == "fin":
+            if n["estado"] == "terminado":
+                self.e.avisar("■ Terminado")
+            elif n["estado"] == "detenido":
+                self.e.avisar("■ Detenido")
+            else:
+                self.e.avisar("■ Con error: " + tr.para_terminal(n["mensaje"] or "", 160))
+
+    def tomar_lote(self, ahora: float, intervalo: float, vaciando: bool) -> list[dict] | None:
+        with self.cerrojo:
+            if self.cerrado or not self.pendientes or ahora < self.reintento_en:
+                return None
+            if not (self.urgente or vaciando or ahora - self.ultimo_envio >= intervalo):
+                return None
+            lote: list[dict] = []
+            total = tr.tam({"turno": self.id, "lote": []})
+            for ev in self.pendientes:
+                b = tr.tam(ev) + 1
+                if len(lote) >= MAX_EVENTOS_LOTE or (lote and total + b > MAX_BYTES_LOTE):
+                    break
+                lote.append(ev)
+                total += b
+            return lote
+
+    def entregados(self, n: int, ahora: float) -> bool:
+        """Quita los `n` primeros (ya están en DeBiens). True si entre ellos iba el `fin`."""
+        with self.cerrojo:
+            if self.cerrado:
+                return False
+            fue_fin = any(ev["tipo"] == "fin" for ev in self.pendientes[:n])
+            del self.pendientes[:n]
+            self.ultimo_envio = ahora
+            self.fallos = 0
+            self.sin_entregar_desde = None
+            self.urgente = len(self.pendientes) >= URGENTE_EVENTOS or any(
+                ev["tipo"] in ("inicio", "fin") for ev in self.pendientes)
+            if fue_fin:
+                self.entregado = True
+            return fue_fin
+
+    # Correr.
+    def empezar(self) -> None:
+        self.hilo = threading.Thread(target=self._correr, name=f"turno-{self.id[:8]}", daemon=True)
+        self.hilo.start()
+
+    def _correr(self) -> None:
+        try:
+            prep = self._preparar()
+            if prep is not None:
+                if self._una_corrida(prep) == "de_cero":
+                    self.e.mapa.quitar(self.sesion)
+                    prep["seguir"] = None
+                    prep["nota"] = EMPIEZA_DE_CERO.format("no encontró la conversación de antes en esta computadora")
+                    prep["args"] = self._args(prep, None)
+                    self._una_corrida(prep)
+        except Exception as e:  # un turno nunca se queda sin su `fin`
+            self.emitir(tr.fin_error(f"Algo falló en el Puente de Obed ({type(e).__name__})."))
+        finally:
+            self.e.resolver_permisos(self, "negar", "detenido")
+            self.terminado = True
+            self.e.turno_terminado(self)
+
+    def _fallar(self, mensaje: str) -> None:
+        self.emitir(tr.fin_error(mensaje))
+
+    def _args(self, prep: dict, seguir: str | None) -> list[str]:
+        if self.asistente == "claude":
+            return lz.args_claude(prep["exe"], prep["mcp"], seguir)
+        return lz.args_codex(prep["exe"], prep["carpeta"], seguir)
+
+    def _preparar(self) -> dict | None:
+        nombre = lz.NOMBRES[self.asistente]
+        if self.detenido:
+            self.emitir(self._fin_detenido())
+            return None
+        try:
+            cfg = cfgmod.leer_config()
+        except cfgmod.ErrorConfig as e:
+            self._fallar(str(e))
+            return None
+        try:
+            carpeta = comprobar_raiz_guardada(cfg.carpeta)
+            if not carpeta.is_dir():
+                raise ErrorCarpeta("la carpeta de trabajo ya no existe.")
+        except ErrorCarpeta as e:
+            self._fallar(ELIGE_CARPETA if not cfg.carpeta else f"La carpeta de trabajo no se puede usar: {e} "
+                                                                f"{ELIGE_CARPETA}")
+            return None
+        exe = self.e.buscar(self.asistente)
+        if not exe:
+            self._fallar(f"No encontré {nombre} en esta computadora. Instálalo, abre una sesión con tu cuenta en la "
+                         f"terminal («{self.asistente}») y vuelve a intentarlo.")
+            return None
+        if self.manera not in MANERAS:  # otra manera: se niega
+            self._fallar("Esa manera de usar a tu asistente no se acepta en esta computadora.")
+            return None
+        llave = None
+        if self.manera == "llave_propia":
+            proveedor = lz.PROVEEDOR[self.asistente]
+            try:
+                llave = self.e.almacen.leer_llave(proveedor)
+            except llavero.SinLlavero:
+                llave = None
+            if not llave:
+                self._fallar(f"Falta tu llave de API de {llavero.PROVEEDORES[proveedor][0]} en esta computadora: "
+                             f"obed-puente llave {proveedor}")
+                return None
+            self.e.oc.agregar(llave)
+        self.carpeta = str(carpeta)
+        prep: dict = {"exe": exe, "carpeta": str(carpeta), "env": lz.entorno(self.asistente, self.manera, llave),
+                      "nota": None, "mcp": None}
+        previa = self.e.mapa.buscar(self.sesion)
+        seguir = None
+        if previa:
+            if previa["asistente"] != self.asistente:
+                prep["nota"] = EMPIEZA_DE_CERO.format("cambió el asistente")
+            elif not _misma_carpeta(previa["carpeta"], str(carpeta)):
+                prep["nota"] = EMPIEZA_DE_CERO.format("cambió la carpeta")
+            else:
+                seguir = previa["id"]
+        prep["seguir"] = seguir
+        if self.asistente == "claude":
+            try:
+                prep["mcp"] = str(lz.escribir_mcp_config(self.e.comando_puente()))
+            except OSError as e:
+                self._fallar(f"No pude preparar las herramientas de DeBiens para {nombre} ({type(e).__name__}).")
+                return None
+        prep["args"] = self._args(prep, seguir)
+        return prep
+
+    def _fin_detenido(self) -> dict:
+        return {"tipo": "fin", "estado": "detenido", "mensaje": self.mensaje_detenido,
+                "segundos": time.monotonic() - self.t0, "rondas": 0, "tokens_entrada": 0, "tokens_salida": 0,
+                "costo_usd": None}
+
+    def _una_corrida(self, prep: dict) -> str | None:
+        clase = tr.TraductorClaude if self.asistente == "claude" else tr.TraductorCodex
+        trad = clase(prep["carpeta"], sigue=bool(prep["seguir"]), version=lambda: lz.version_de(prep["exe"]))
+        if prep["nota"]:
+            self.emitir(tr.nota(prep["nota"]))
+        if self.asistente == "codex" and not prep["seguir"]:
+            self.emitir(tr.nota(CODEX_SIN_PERMISOS))
+        with self.cerrojo:
+            if self.detenido:
+                proc = None
+            else:
+                try:
+                    proc = self.proc = lz.Proceso(prep["args"], cwd=prep["carpeta"], env=prep["env"])
+                except lz.ErrorLanzar as e:
+                    proc, error = None, str(e)
+                except OSError as e:
+                    proc, error = None, f"No pude arrancar {lz.NOMBRES[self.asistente]} ({type(e).__name__})."
+                else:
+                    error = None
+        if proc is None:
+            self.emitir(self._fin_detenido() if self.detenido else tr.fin_error(error))
+            return None
+        if self.asistente == "claude":
+            mensaje = {"type": "user", "message": {"role": "user", "content": tr.limpiar(self.texto)}}
+            proc.escribir_en_hilo((json.dumps(mensaje, ensure_ascii=True) + "\n").encode("ascii"), cerrar=False)
+        else:
+            proc.escribir_en_hilo(tr.limpiar(self.texto).encode("utf-8"), cerrar=True)
+        guardado = None
+        avisado_grande = False
+        for linea in proc.renglones():
+            if self.cerrado:
+                continue  # olvidado: se vacía el tubo sin mandar nada
+            if linea is None:
+                if not avisado_grande:
+                    avisado_grande = True
+                    self.emitir(tr.nota(tr.NOTA_GRANDE))
+                continue
+            try:
+                o = json.loads(linea)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(o, dict):
+                continue
+            if self.asistente == "claude" and o.get("type") == "control_request":
+                self._control(proc, o)
+                continue
+            for ev in trad.evento(o):
+                self.emitir(ev)
+            if trad.id_conversacion and trad.id_conversacion != guardado:
+                guardado = trad.id_conversacion
+                self.e.mapa.guardar(self.sesion, self.asistente, guardado, prep["carpeta"])
+            if self.asistente == "claude" and o.get("type") == "result":
+                proc.cerrar_entrada()  # fin del turno: con la entrada cerrada, Claude Code termina
+        codigo = proc.esperar(30)
+        if codigo is None:
+            proc.matar()
+            codigo = proc.esperar(5)
+        self.e.resolver_permisos(self, "negar", "detenido")
+        # Se oculta TODO lo que quedó de stderr y después se toma su final (un recorte no deja medio secreto).
+        stderr = self.e.oc(tr.limpiar(proc.final_stderr()))
+        proc.cerrar()
+        if self.cerrado:
+            return None
+        if prep["seguir"] and not trad.arranco and not self.detenido:
+            return "de_cero"  # el asistente no arrancó al seguir la conversación: otra vez, desde cero
+        for ev in trad.cierre(detenido=self.detenido, mensaje_detenido=self.mensaje_detenido,
+                              segundos=time.monotonic() - self.t0, stderr=stderr, codigo=codigo):
+            self.emitir(ev)
+        return None
+
+    # Los permisos (sólo Claude Code los pide).
+    def _control(self, proc: lz.Proceso, o: dict) -> None:
+        rid = o.get("request_id")
+        req = o.get("request") if isinstance(o.get("request"), dict) else {}
+        if req.get("subtype") != "can_use_tool":
+            proc.escribir_json({"type": "control_response", "response": {
+                "subtype": "error", "request_id": rid,
+                "error": "El chat de Obed en DeBiens no maneja esta petición."}})
+            return
+        threading.Thread(target=self._permiso, args=(proc, rid, req), daemon=True).start()
+
+    def _permiso(self, proc: lz.Proceso, rid: object, req: dict) -> None:
+        entrada = req.get("input")
+        if isinstance(entrada, dict):
+            decision, motivo = self.e.pedir_permiso(self, tr.a_texto(req.get("tool_name")) or "?", entrada,
+                                                    _motivo_de(req))
+        else:
+            decision, motivo = "negar", "raro"
+        if decision in ("permitir", "siempre"):
+            r = {"behavior": "allow", "updatedInput": entrada}  # el input original, sin tocar
+        else:
+            r = {"behavior": "deny", "message": NEGAR.get(motivo, NEGAR["pantalla"])}
+        proc.escribir_json({"type": "control_response",
+                            "response": {"subtype": "success", "request_id": rid, "response": r}})
+
+    # Detener y olvidar.
+    def detener(self, mensaje: str | None = None) -> None:
+        with self.cerrojo:
+            if self.detenido or self.terminado:
+                return
+            self.detenido = True
+            self.mensaje_detenido = mensaje
+            proc = self.proc
+        self.e.resolver_permisos(self, "negar", "detenido")
+        if proc is None:
+            return  # todavía no arrancaba: `_una_corrida` lo ve y manda su fin «detenido»
+        if self.asistente == "claude":
+            proc.interrumpir_claude()
+        else:
+            proc.interrumpir_senal()
+        t = threading.Timer(self.e.gracia_detener, self._matar_si_sigue, args=(proc,))
+        t.daemon = True
+        t.start()
+
+    @staticmethod
+    def _matar_si_sigue(proc: lz.Proceso) -> None:
+        if proc.vivo():
+            proc.matar()
+
+    def olvidar(self) -> None:
+        with self.cerrojo:
+            self.cerrado = True
+            self.pendientes.clear()
+            self._notas_previas.clear()
+        self.detener()
+
+
+def _motivo_de(req: dict) -> str | None:
+    """Por qué pide permiso el asistente (lo que dice Claude Code), con la ruta que no pudo tocar si la trae."""
+    m = req.get("decision_reason") or req.get("description") or req.get("title")
+    if isinstance(m, dict):
+        m = m.get("reason") or m.get("type")
+    texto = tr.a_texto(m)
+    if req.get("blocked_path"):
+        texto = (texto + " " if texto else "") + f"(ruta: {tr.a_texto(req['blocked_path'])})"
+    return texto or None
+
+
+# ── El bucle ─────────────────────────────────────────────────────────────────
+
+class Espejo:
+    def __init__(self, cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Callable[[str], object] | None = None,
+                 comando: list[str] | None = None, buscar: Callable[[str], str | None] = asistentes.buscar_ejecutable,
+                 intervalo_lote: float = 1.5, espera_permiso: float = 15 * 60 + 30, gracia_detener: float = 5.0,
+                 espera_apagado: float = 60.0, espera_rechazo: float = 60.0, tiempo_pedidos: float = 40.0,
+                 max_turnos: int = 2, tope_sin_entregar: float = 300.0, cache_llaves: float = 300.0) -> None:
+        self.cfg = cfg
+        self.almacen = almacen
+        self.sesion = oauth.Sesion(cfg, almacen)
+        self.oc = Ocultador()
+        self.cliente = ClienteEspejo(self.sesion, self.oc)
+        self.mapa = MapaSesiones(cfgmod.carpeta_config() / "espejo-sesiones.json")
+        self._avisar = avisar or (lambda t: print(t, flush=True))
+        self._comando = comando
+        self.buscar = buscar
+        self.intervalo_lote = intervalo_lote
+        self.espera_permiso = espera_permiso
+        self.gracia_detener = gracia_detener
+        self.espera_apagado = espera_apagado
+        self.espera_rechazo = espera_rechazo
+        self.tiempo_pedidos = tiempo_pedidos
+        self.max_turnos = max_turnos
+        self.tope_sin_entregar = tope_sin_entregar
+        self.cache_llaves = cache_llaves
+        self.cerrojo = threading.RLock()
+        self.turnos: dict[str, Turno] = {}      # aceptados, hasta que su `fin` llega a DeBiens
+        self.cola: list[Turno] = []             # aceptados que esperan su lugar
+        self.activos: set[Turno] = set()        # corriendo ahora (dos como mucho)
+        self.permisos: dict[str, Permiso] = {}
+        self._reservas = 0
+        self.vistos: OrderedDict[str, bool] = OrderedDict()  # un turno que llega dos veces no corre dos veces
+        self.parar = threading.Event()
+        self.fatal: str | None = None
+        self._cartero_cond = threading.Condition()
+        self._vaciando = False
+        self._cartero_limite = 0.0
+        self._en_linea = False
+        self._fallos = 0
+        self._avisos: set[str] = set()
+        self._llaves: tuple[float, list[str]] = (-1e18, [])
+        self._hilos: list[threading.Thread] = []
+
+    def avisar(self, texto: str) -> None:
+        try:
+            self._avisar(texto)
+        except Exception:
+            pass
+
+    def _avisar_una_vez(self, clave: str, texto: str) -> None:
+        if clave not in self._avisos:
+            self._avisos.add(clave)
+            self.avisar(texto)
+
+    def comando_puente(self) -> list[str]:
+        if self._comando is None:
+            self._comando = asistentes.comando_puente()
+        return self._comando
+
+    # Lo que se le dice a DeBiens en cada espera.
+    def _hay_carpeta(self) -> bool:
+        try:
+            return comprobar_raiz_guardada(cfgmod.leer_config().carpeta).is_dir()
+        except (ErrorCarpeta, cfgmod.ErrorConfig, OSError):
+            return False
+
+    def _llaves_api(self) -> list[str]:
+        """Sólo los NOMBRES de las llaves guardadas. Se revisa cada 5 minutos (un llavero cerrado pediría abrirse)."""
+        cuando, lista = self._llaves
+        if time.monotonic() - cuando < self.cache_llaves:
+            return lista
+        lista = []
+        for p in llavero.PROVEEDORES:
+            try:
+                if self.almacen.leer_llave(p):
+                    lista.append(p)
+            except llavero.SinLlavero:
+                pass
+        self._llaves = (time.monotonic(), lista)
+        return lista
+
+    def cuerpo_pedidos(self, saliendo: bool = False) -> dict:
+        with self.cerrojo:
+            vivos = [t for t in self.turnos.values() if not t.cerrado and not t.rechazado]
+            corriendo = [t.id for t in vivos][:MAX_ACEPTADOS]
+            esperando = list(self.permisos)[:MAX_ESPERANDO]
+        return {"version": VERSION, "asistentes": [a for a in ASISTENTES if self.buscar(a)],
+                "carpeta": self._hay_carpeta(), "llaves_api": self._llaves_api(), "corriendo": corriendo,
+                "esperando": esperando, "saliendo": saliendo}
+
+    # Una espera larga.
+    def una_vuelta(self) -> float:
+        """Una llamada a `pedidos`; devuelve cuántos segundos esperar antes de la siguiente."""
+        cuerpo = self.cuerpo_pedidos()
+        aviso = None
+        if not self._en_linea:  # si la espera sigue abierta a los 2 s, DeBiens la aceptó
+            aviso = threading.Timer(2.0, self._conectado)
+            aviso.daemon = True
+            aviso.start()
+        t0 = time.monotonic()
+        try:
+            estado, d = self.cliente.post(RUTA_PEDIDOS, cuerpo, tiempo=self.tiempo_pedidos)
+        except Desconectado as e:
+            self._fatal(str(e))
+            return 0
+        except (red.ErrorRed, oauth.ErrorVinculo):
+            return self._sin_red()
+        finally:
+            if aviso:
+                aviso.cancel()
+        if estado == 200 and isinstance(d, dict) and d.get("ok") is True:
+            self._conectado()
+            hubo = self.atender(d)
+            return 1.0 if not hubo and time.monotonic() - t0 < 0.5 else 0.0
+        if estado == 404:
+            self._en_linea = False
+            self._avisar_una_vez("404", "Este DeBiens todavía no tiene el chat de Obed para tu computadora. Vuelvo a "
+                                        "intentar cada minuto.")
+            return self.espera_apagado
+        if estado in (409, 422) and isinstance(d, dict):
+            self._en_linea = False
+            msg = tr.para_terminal(d.get("mensaje") or d.get("error") or f"DeBiens contestó {estado}.", 300)
+            self._avisar_una_vez("rechazo:" + msg, f"DeBiens: {msg} (vuelvo a intentar en un minuto)")
+            return self.espera_rechazo
+        return self._sin_red()  # un 5xx o algo que no se entiende: como si no hubiera red
+
+    def _conectado(self) -> None:
+        with self.cerrojo:
+            if self._en_linea:
+                return
+            self._en_linea = True
+            self._fallos = 0
+        self.avisar("Conectado con DeBiens. Esperando pedidos de la ventana de Obed… (Ctrl+C para salir)")
+
+    def _sin_red(self) -> float:
+        with self.cerrojo:
+            antes = self._en_linea or self._fallos == 0
+            self._en_linea = False
+            self._fallos += 1
+            espera = float(min(60, 2 ** self._fallos))  # 2, 4, 8 … 60
+        if antes:
+            self.avisar("Sin conexión con DeBiens. Sigo intentando (cada vez espero más, hasta un minuto).")
+        return espera
+
+    def _fatal(self, mensaje: str) -> None:
+        with self.cerrojo:
+            if self.fatal is None:
+                self.fatal = mensaje
+        self.parar.set()
+
+    # Lo que trae DeBiens.
+    def atender(self, d: dict) -> bool:
+        hubo = False
+        for x in d.get("decisiones") or []:
+            if isinstance(x, dict):
+                p = self.permisos.get(x.get("permiso")) if isinstance(x.get("permiso"), str) else None
+                if p:
+                    motivo = x.get("motivo") if x.get("motivo") in MOTIVOS else "pantalla"
+                    p.resolver(x.get("decision") if x.get("decision") in DECISIONES else "negar", motivo)
+                    hubo = True
+        for tid in d.get("detener") or []:
+            t = self.turnos.get(tid) if isinstance(tid, str) else None
+            if t:
+                self._detener(t)
+                hubo = True
+        for tid in d.get("olvidar") or []:
+            t = self.turnos.get(tid) if isinstance(tid, str) else None
+            if t:
+                self._olvidar(t)
+                hubo = True
+        for x in d.get("turnos") or []:
+            if isinstance(x, dict) and self._aceptar(x):
+                hubo = True
+        return hubo
+
+    def _aceptar(self, x: dict) -> bool:
+        tid = x.get("turno")
+        if not tr.es_uuid(tid) or self.parar.is_set():
+            return False
+        with self.cerrojo:
+            if tid in self.vistos:
+                return False
+            self.vistos[tid] = True
+            while len(self.vistos) > 2000:
+                self.vistos.popitem(last=False)
+            asistente = x.get("asistente") if x.get("asistente") in ASISTENTES else "claude"
+            texto = x.get("texto")
+            t = Turno(self, tid, x.get("sesion"), asistente, x.get("manera"), texto if isinstance(texto, str) else "")
+            problema = None
+            if not tr.es_uuid(x.get("sesion")):
+                problema = "El pedido llegó sin su chat."
+            elif x.get("asistente") not in ASISTENTES:
+                problema = "Ese asistente no se maneja desde esta computadora (sólo Claude Code y Codex)."
+            elif not isinstance(texto, str) or not texto.strip():
+                problema = "El pedido llegó vacío."
+            elif len(texto) > TOPE_PEDIDO:
+                problema = "El pedido pasa de 8,000 letras."
+            elif len([v for v in self.turnos.values() if not v.cerrado and not v.rechazado]) >= MAX_ACEPTADOS:
+                problema = (f"Esta computadora ya tiene {MAX_ACEPTADOS} pedidos en curso: espera a que termine "
+                            "alguno.")
+            self.turnos[tid] = t
+            if problema:
+                t.rechazado = True
+                t.terminado = True
+            else:
+                self.cola.append(t)
+        if problema:
+            t.emitir(tr.fin_error(problema))
+            return True
+        self.avisar(f"▶ Pedido: «{vista(t.texto, self.oc)}»")
+        self._lanzar_si_cabe()
+        return True
+
+    def _lanzar_si_cabe(self) -> None:
+        with self.cerrojo:
+            while len(self.activos) < self.max_turnos and not self.parar.is_set():
+                ocupadas = {t.sesion for t in self.activos}  # dos pedidos del MISMO chat van uno tras otro
+                sig = next((t for t in self.cola if t.sesion not in ocupadas), None)
+                if sig is None:
+                    return
+                self.cola.remove(sig)
+                self.activos.add(sig)
+                sig.empezar()
+
+    def _detener(self, t: Turno, mensaje: str | None = None) -> None:
+        with self.cerrojo:
+            en_cola = t in self.cola
+            if en_cola:
+                self.cola.remove(t)
+                t.detenido, t.mensaje_detenido, t.terminado = True, mensaje, True
+        if en_cola:
+            t.emitir(t._fin_detenido())
+        else:
+            t.detener(mensaje)
+
+    def _olvidar(self, t: Turno) -> None:
+        with self.cerrojo:
+            if t in self.cola:
+                self.cola.remove(t)
+                t.terminado = True
+            self.turnos.pop(t.id, None)
+        t.olvidar()
+
+    def turno_terminado(self, t: Turno) -> None:
+        with self.cerrojo:
+            self.activos.discard(t)
+            if t.cerrado or t.entregado:
+                self.turnos.pop(t.id, None)
+        self._lanzar_si_cabe()
+
+    # Los permisos.
+    def resolver_permisos(self, t: Turno, decision: str, motivo: str) -> None:
+        with self.cerrojo:
+            ps = [self.permisos[i] for i in t.permisos if i in self.permisos]
+        for p in ps:
+            p.resolver(decision, motivo)
+
+    def pedir_permiso(self, t: Turno, nombre: str, entrada: dict, motivo: str | None) -> tuple[str, str]:
+        if t.detenido or t.cerrado:
+            return "negar", "detenido"
+        detalle = tr.detalle_pedido(nombre, entrada)
+        if len(detalle) > TOPE_DETALLE_PERMISO:
+            self.avisar("  Permiso negado sin preguntar: el pedido es demasiado largo para enseñarlo entero.")
+            return "negar", "largo"
+        descripcion = tr.describir(nombre, entrada, t.carpeta)
+        cuerpo = {"turno": t.id, "herramienta": tr.recortar(self.oc(tr.limpiar(nombre)), 100),
+                  "descripcion": tr.recortar(self.oc(tr.limpiar(descripcion)), 300),
+                  "detalle": tr.recortar(self.oc(tr.limpiar(detalle)), TOPE_DETALLE_PERMISO),
+                  "motivo": tr.recortar(self.oc(tr.limpiar(motivo)), 1_000) if motivo else None,
+                  "huella": tr.huella(nombre, entrada)}
+        with self.cerrojo:  # el lugar se aparta ANTES de preguntar: `esperando` nunca pasa de 20
+            if len(self.permisos) + self._reservas >= MAX_ESPERANDO:
+                return "negar", "demasiados"
+            self._reservas += 1
+        reserva = [True]
+        try:
+            return self._preguntar(t, cuerpo, descripcion, reserva)
+        finally:
+            with self.cerrojo:
+                if reserva[0]:
+                    self._reservas -= 1
+
+    def _preguntar(self, t: Turno, cuerpo: dict, descripcion: str, reserva: list) -> tuple[str, str]:
+        with t.cerrojo:
+            t.urgente = True  # que el paso llegue a DeBiens junto con su permiso
+        self.avisar_cartero()
+        self.avisar(f"  ? Pide permiso: {tr.para_terminal(self.oc(descripcion), 120)} (contesta en la ventana de "
+                    "Obed)")
+        try:
+            estado, d = self.cliente.post(RUTA_PERMISOS, cuerpo)
+        except Desconectado as e:
+            self._fatal(str(e))
+            return "negar", "error"
+        except (red.ErrorRed, oauth.ErrorVinculo):
+            self.avisar("  No pude preguntar en DeBiens (sin conexión): negado.")
+            return "negar", "error"
+        if estado != 200 or not isinstance(d, dict) or d.get("ok") is not True:
+            self.avisar("  DeBiens no aceptó la pregunta: negado.")
+            return "negar", "error"
+        if d.get("decision") == "permitir":  # un «Siempre en este chat» de antes lo cubre
+            self.avisar("  Permitido (siempre en este chat).")
+            return "permitir", "siempre"
+        pid = d.get("permiso")
+        if not tr.es_uuid(pid):
+            return "negar", "error"
+        p = Permiso(pid, t)
+        with self.cerrojo:  # el lugar apartado pasa a ser el de este permiso
+            self.permisos[pid] = p
+            t.permisos.add(pid)
+            self._reservas -= 1
+            reserva[0] = False
+        if t.detenido or t.cerrado:
+            p.resolver("negar", "detenido")
+        listo = p.evento.wait(self.espera_permiso)
+        with self.cerrojo:
+            self.permisos.pop(pid, None)
+            t.permisos.discard(pid)
+        decision, motivo_d = (p.decision, p.motivo) if listo else ("negar", "sin_respuesta")
+        if decision in ("permitir", "siempre"):
+            self.avisar("  Permitido.")
+        else:
+            self.avisar("  No permitido" + (" (nadie contestó en 15 minutos)." if motivo_d == "sin_respuesta" else "."))
+        return decision, motivo_d
+
+    # El cartero: los lotes de eventos.
+    def avisar_cartero(self) -> None:
+        with self._cartero_cond:
+            self._cartero_cond.notify_all()
+
+    def _cartero(self) -> None:
+        while True:
+            with self._cartero_cond:
+                self._cartero_cond.wait(0.1)
+            if self.fatal:
+                return
+            ahora = time.monotonic()
+            with self.cerrojo:
+                turnos = list(self.turnos.values())
+            for t in turnos:
+                lote = t.tomar_lote(ahora, self.intervalo_lote, self._vaciando)
+                if lote:
+                    self._mandar_lote(t, lote)
+            if self._vaciando:
+                with self.cerrojo:
+                    queda = any(t.pendientes and not t.cerrado for t in self.turnos.values())
+                if not queda or time.monotonic() > self._cartero_limite:
+                    return
+
+    def _mandar_lote(self, t: Turno, lote: list[dict]) -> None:
+        ahora = time.monotonic()
+        try:
+            estado, d = self.cliente.post(RUTA_EVENTOS, {"turno": t.id, "lote": lote})
+        except Desconectado as e:
+            self._fatal(str(e))
+            return
+        except (red.ErrorRed, oauth.ErrorVinculo):
+            estado, d = 0, None
+        if estado == 200 and isinstance(d, dict) and d.get("ok") is True:
+            if t.entregados(len(lote), ahora):
+                with self.cerrojo:
+                    if t.terminado:
+                        self.turnos.pop(t.id, None)
+            return
+        if estado == 409 and isinstance(d, dict) and d.get("error") == "turno_cerrado":
+            # DeBiens ya no acepta este turno (se detuvo o se perdió): se para el proceso y no se manda nada más.
+            with self.cerrojo:
+                self.turnos.pop(t.id, None)
+                if t in self.cola:
+                    self.cola.remove(t)
+                    t.terminado = True
+            t.olvidar()
+            return
+        if 400 <= estado < 500 and estado != 429:
+            # DeBiens rechazó el lote: reintentarlo igual no lo arregla. Se descarta y se sigue con lo demás.
+            self._avisar_una_vez(f"lote{estado}", f"DeBiens no aceptó unos eventos (contestó {estado}).")
+            if t.entregados(len(lote), ahora):
+                with self.cerrojo:
+                    if t.terminado:
+                        self.turnos.pop(t.id, None)
+            return
+        # Sin red, un 5xx o un 429: se reintenta con espera creciente. Si pasa mucho sin poder entregar, la persona ya
+        # no ve ni puede detener a su asistente: se detiene.
+        with t.cerrojo:
+            t.fallos += 1
+            t.reintento_en = ahora + min(60, 2 ** t.fallos)
+            if t.sin_entregar_desde is None:
+                t.sin_entregar_desde = ahora
+            perdido = (ahora - t.sin_entregar_desde > self.tope_sin_entregar
+                       or len(t.pendientes) > MAX_PENDIENTES) and not t.detenido
+        if perdido:
+            self.avisar("Sin conexión con DeBiens desde hace rato: detengo a tu asistente.")
+            t.detener(SIN_ENTREGAR)
+
+    # Arrancar y cerrar.
+    def correr(self) -> int:
+        self.avisar("Conectando con DeBiens…")
+        cartero = threading.Thread(target=self._cartero, name="cartero", daemon=True)
+        espera = threading.Thread(target=self._bucle, name="pedidos", daemon=True)
+        self._hilos = [cartero, espera]
+        cartero.start()
+        espera.start()
+        viejas = _capturar_senales()
+        try:
+            try:
+                while not self.parar.is_set():
+                    self.parar.wait(0.5)
+            except KeyboardInterrupt:
+                self.avisar("\nCerrando…")
+            self.parar.set()
+            try:
+                self.cerrar()
+            except KeyboardInterrupt:  # un segundo Ctrl+C: se mata todo sin esperar
+                self._matar_todo()
+        finally:
+            _soltar_senales(viejas)
+        if self.fatal:
+            self.avisar(self.fatal)
+            return 1
+        self.avisar("Listo. El chat de Obed quedó fuera de línea en esta computadora.")
+        return 0
+
+    def salir(self) -> None:
+        """Lo mismo que Ctrl+C (para quien lo use desde otro hilo)."""
+        self.parar.set()
+
+    def _bucle(self) -> None:
+        while not self.parar.is_set():
+            try:
+                espera = self.una_vuelta()
+            except Exception as e:  # nada tumba el bucle en silencio
+                self._avisar_una_vez("x:" + type(e).__name__, f"Algo falló al hablar con DeBiens ({type(e).__name__}); "
+                                                               "sigo intentando.")
+                espera = 5.0
+            if espera:
+                self.parar.wait(espera)
+
+    def cerrar(self) -> None:
+        """Al salir: parar lo que corre (con su `fin` «detenido»), vaciar los lotes y una última llamada con
+        `saliendo: true` para que DeBiens marque esta computadora fuera de línea."""
+        with self.cerrojo:
+            cola, self.cola = list(self.cola), []
+            activos = list(self.activos)
+        for t in cola:
+            with self.cerrojo:
+                t.detenido, t.mensaje_detenido, t.terminado = True, SALIDA, True
+            t.emitir(t._fin_detenido())
+        for t in activos:
+            t.detener(SALIDA)
+        limite = time.monotonic() + self.gracia_detener + 5
+        for t in activos:
+            if t.hilo:
+                t.hilo.join(max(0.0, limite - time.monotonic()))
+        self._matar_todo()
+        if self.fatal:
+            return  # sin vínculo ni conexión aceptada no hay a quién avisar
+        self._vaciando = True
+        self._cartero_limite = time.monotonic() + 10
+        self.avisar_cartero()
+        if self._hilos:
+            self._hilos[0].join(12)
+        try:
+            self.cliente.post(RUTA_PEDIDOS, self.cuerpo_pedidos(saliendo=True), tiempo=10)
+        except (Desconectado, red.ErrorRed, oauth.ErrorVinculo):
+            pass
+
+    def _matar_todo(self) -> None:
+        with self.cerrojo:
+            activos = list(self.activos)
+        for t in activos:
+            if t.proc is not None and t.proc.vivo():
+                t.proc.matar()
+
+
+def _capturar_senales() -> dict:
+    """POSIX: cerrar la terminal (SIGHUP) o un `kill` (SIGTERM) hacen lo mismo que Ctrl+C. Sin esto, el asistente (que
+    vive en su propio grupo de procesos) se quedaría corriendo sin nadie que lo vea."""
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        return {}
+
+    def como_ctrl_c(signum, frame):
+        raise KeyboardInterrupt
+
+    viejas = {}
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            viejas[s] = signal.signal(s, como_ctrl_c)
+        except (ValueError, OSError):
+            pass
+    return viejas
+
+
+def _soltar_senales(viejas: dict) -> None:
+    for s, h in viejas.items():
+        try:
+            signal.signal(s, h)
+        except (ValueError, OSError):
+            pass
+
+
+def _imprimir(texto: str) -> None:
+    print(texto, flush=True)
+
+
+def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Callable[[str], object] = _imprimir,
+                  **opciones) -> int:
+    """`obed-puente espejo`: un solo bucle por computadora (candado), y sólo con la computadora conectada."""
+    try:
+        candado = Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock", esperar=False)
+        candado.__enter__()
+    except CandadoOcupado:
+        avisar("Ya hay un «obed-puente espejo» abierto en esta computadora (en otra ventana). Usa ése, o ciérralo con "
+               "Ctrl+C antes de abrir otro.")
+        return 3
+    try:
+        try:
+            cred = almacen.leer(cfg.origen)
+        except llavero.SinLlavero as e:
+            avisar(str(e))
+            return 1
+        if not cred:
+            avisar("Esta computadora no está conectada con DeBiens: pulsa «Conectar esta computadora» en DeBiens "
+                   "(Configuración › Conexiones) o corre «obed-puente conectar».")
+            return 1
+        if not cfg.carpeta:
+            avisar("Ojo: todavía no eliges la carpeta de trabajo; los pedidos no van a correr hasta que la elijas "
+                   "(«obed-puente carpeta»).")
+        return Espejo(cfg, almacen, avisar=avisar, **opciones).correr()
+    finally:
+        candado.__exit__(None, None, None)
