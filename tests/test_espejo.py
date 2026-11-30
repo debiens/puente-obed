@@ -1877,6 +1877,53 @@ class GitDeVerdad(unittest.TestCase):
         self.assertFalse(self.seguro_con(("remote.origin.url", "ssh://localhost/home/ana/r.git")))
 
 
+    def test_submodulo_llamado_logs_y_arbol_llamado_info(self):
+        marca = self.raiz.parent / "corrio-fsmonitor"
+        guion = self._fsmonitor(marca)
+        sub = self.raiz.parent / "sub"
+        sub.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=sub)
+        self.git("commit", "-q", "--allow-empty", "-m", "sub", cwd=sub)
+        # Los nombres que el puente dejaba fuera dentro de un gitdir: «logs» e «info».
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "logs", str(sub), "lg")
+        self.git("commit", "-q", "-m", "con submódulo")
+        self.git("worktree", "add", "-q", "-b", "otra", str(self.raiz.parent / "info"))
+        config_logs = self.raiz / ".git" / "modules" / "logs" / "config"
+        arbol_info = self.raiz / ".git" / "worktrees" / "info"
+        self.assertTrue(config_logs.exists())
+        self.assertTrue((arbol_info / "commondir").exists())
+        with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(self.conf)}):
+            e = self._espejo([])
+            base = cuarentena.foto(str(self.raiz))
+            self.assertIn(".git/modules/logs/config", base.entradas)
+            self.assertIn(".git/worktrees/info/commondir", base.entradas)
+            self.assertFalse([r for r in base.entradas if "/objects/" in r or "/refs/" in r])
+            config_logs.write_text(config_logs.read_text() + f"[core]\n\tfsmonitor = {guion}\n")
+            (arbol_info / "config.worktree").write_text(f"[core]\n\tfsmonitor = {guion}\n")
+            self.git("status")  # el submódulo «logs» corre su fsmonitor
+            self.assertTrue(marca.exists())
+            _, nota, problema = e.revisar_carpeta(str(self.raiz), base, espejo.POR_EL_ASISTENTE)
+        self.assertIsNone(problema)
+        for r in (".git/modules/logs/config", ".git/worktrees/info/config.worktree"):
+            self.assertIn(r, nota)
+            self.assertFalse((self.raiz / r).exists())
+
+    def test_un_head_plantado_no_esconde_un_gitdir_anidado(self):
+        # Un «HEAD» plantado hace que .git/modules/a parezca un gitdir; su «logs» lleva un config (un submódulo «a/logs»).
+        a = self.raiz / ".git" / "modules" / "a"
+        (a / "logs").mkdir(parents=True)
+        (a / "HEAD").write_text("ref: refs/heads/main\n")
+        (a / "logs" / "config").write_text("[core]\n\tfsmonitor = /tmp/x\n")
+        (a / "objects").mkdir()
+        for i in range(5):
+            (a / "objects" / f"o{i}").write_text("x")
+        for por_fd in (True, False):
+            with self.subTest(descriptores=por_fd), mock.patch.object(cuarentena, "POR_DESCRIPTORES", por_fd):
+                f = cuarentena.foto(str(self.raiz))
+                self.assertIn(".git/modules/a/logs/config", f.entradas)
+                self.assertFalse([r for r in f.entradas if "/objects/" in r])  # lo que no parece un gitdir, fuera
+
+
 class SesionesEnlazadas(unittest.TestCase):
     """INFO: un `auth.json` enlazado con stow o chezmoi se lee si el destino está en la carpeta personal, una vez."""
 

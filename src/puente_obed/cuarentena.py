@@ -59,9 +59,20 @@ _GIT_FUERA = frozenset({"objects", "refs", "logs", "info", "lfs", "rr-cache", "r
                         "sequencer", "svn"})
 
 
-def _en_git(nombre: str, es_dir: bool, modo: int) -> tuple[bool, str | int | None]:
-    """Dentro de un `.git` (`modo` 1) o de sus `modules/` y `worktrees/` (`modo` 2, donde cada carpeta puede ser otro
-    git o parte del nombre de un submódulo): (¿se registra?, cómo se entra si es carpeta: «todo», un modo, o None)."""
+# Lo que hace de una carpeta un gitdir (bajo `modules/` y `worktrees/`), y lo que hace que una de sus subcarpetas
+# «de fuera» (logs, info…) parezca OTRO gitdir anidado (un submódulo llamado «a/logs»).
+_MARCAS_GITDIR = frozenset({"head", "commondir", "gitdir"})
+_PARECE_GITDIR = ("HEAD", "config", "config.worktree", "commondir", "gitdir")
+
+
+def _en_git(nombre: str, es_dir: bool, modo: int, gitdir: bool = False) -> tuple[bool, str | int | None]:
+    """Dentro de un `.git` (`modo` 1) o de sus `modules/` y `worktrees/` (`modo` 2): (¿se registra?, cómo se entra si
+    es carpeta: «todo», un modo, «si_parece» o None).
+
+    En `modo` 2 cada carpeta puede ser otro git o PARTE DEL NOMBRE de un submódulo o un árbol de trabajo (que se puede
+    llamar «logs» o «info»): sólo dentro de una carpeta que ES un gitdir (`gitdir`: tiene HEAD, commondir o gitdir) se
+    dejan fuera objetos, referencias y bitácoras, y aun ahí una de ellas se recorre si parece otro gitdir («si_parece»:
+    lleva HEAD, config…). Una carpeta sin esas marcas es parte de un nombre: se entra a todo."""
     n = nombre.casefold()
     if not es_dir:
         return n.startswith("config") or n in _GIT_ARCHIVOS, None
@@ -69,9 +80,15 @@ def _en_git(nombre: str, es_dir: bool, modo: int) -> tuple[bool, str | int | Non
         return True, "todo"
     if n in _GIT_ANIDADOS:
         return False, 2
-    if n in _GIT_FUERA:
-        return False, None
-    return False, (2 if modo == 2 else None)
+    if modo == 1:
+        return False, None  # el .git de arriba: lo demás (objetos, referencias, bitácoras) no
+    if gitdir and n in _GIT_FUERA:
+        return False, "si_parece"
+    return False, 2
+
+
+def _parece_gitdir(existe) -> bool:
+    return any(existe(m) for m in _PARECE_GITDIR)
 
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _ARCH = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -192,12 +209,21 @@ def _registrar_fd(f: Foto, fd: int, nombre: str, ps: list[str], st: os.stat_resu
             pass
 
 
+def _existe_fd(fd: int, rel: str) -> bool:
+    try:
+        os.stat(rel, dir_fd=fd, follow_symlinks=False)
+        return True
+    except OSError:
+        return False
+
+
 def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, git: int = 0) -> None:
     try:
         nombres = os.listdir(fd)
     except OSError:
         f.completa = False
         return
+    gitdir_aqui = git == 2 and any(x.casefold() in _MARCAS_GITDIR for x in nombres)
     for nombre in nombres:
         f.vistas += 1
         if f.vistas > TOPE_ENTRADAS:
@@ -215,7 +241,9 @@ def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, 
             continue
         es_dir = stat.S_ISDIR(st.st_mode)
         if git:
-            es, entrar = _en_git(nombre, es_dir, git)
+            es, entrar = _en_git(nombre, es_dir, git, gitdir_aqui)
+            if entrar == "si_parece":
+                entrar = 2 if _parece_gitdir(lambda m: _existe_fd(fd, f"{nombre}/{m}")) else None
             hijo_dentro, hijo_git = (True, 0) if entrar == "todo" else (False, entrar)
         else:
             es = dentro or vigilado(ps) or (es_git(nombre) and not es_dir)
@@ -382,6 +410,7 @@ def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: F
     except OSError:
         f.completa = False
         return
+    gitdir_aqui = git == 2 and any(x.casefold() in _MARCAS_GITDIR for x in nombres)
     for nombre in nombres:
         f.vistas += 1
         if f.vistas > TOPE_ENTRADAS:
@@ -400,7 +429,9 @@ def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: F
             continue
         es_dir = stat.S_ISDIR(st.st_mode) and not es_enlace(st)
         if git:
-            es, entrar = _en_git(nombre, es_dir, git)
+            es, entrar = _en_git(nombre, es_dir, git, gitdir_aqui)
+            if entrar == "si_parece":
+                entrar = 2 if _parece_gitdir(lambda m: os.path.lexists(os.path.join(ruta, m))) else None
             hijo_dentro, hijo_git = (True, 0) if entrar == "todo" else (False, entrar)
         else:
             es = dentro or vigilado(ps) or (es_git(nombre) and not es_dir)

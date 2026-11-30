@@ -221,14 +221,18 @@ camino se cambia por un enlace, el puente no lo sigue, no trae nada de fuera y t
 Con git, dentro de cada `.git` el puente vigila todo archivo cuyo nombre empiece con `config` (`config`,
 `config.worktree`…), `commondir` y `gitdir`, todo lo de `hooks/`, `remotes/` y `branches/`, y recorre con esa misma
 regla `modules/` y `worktrees/` (cada submódulo y cada árbol de trabajo es otro git: un `fsmonitor` en la configuración
-de un submódulo corre con tu `git status`); no entra a objetos, referencias ni bitácoras. Todo eso, nuevo o cambiado,
+de un submódulo corre con tu `git status`; y como un submódulo o un árbol se puede llamar «logs» o «info», ahí sólo se
+dejan fuera los objetos, referencias y bitácoras de lo que de verdad es un git, y aun así se mira si dentro hay otro);
+no entra a objetos, referencias ni bitácoras. Todo eso, nuevo o cambiado,
 va **siempre** a cuarentena. Los ganchos de ejemplo (`hooks/*.sample`, que git nunca corre) no cuentan. La única
 excepción es el `.git/config` de un repositorio: si sólo cambió en **remotos de red, ramas o datos de usuario** (lo que hacen `git remote add` o `git push -u`) **se queda** en
 su lugar, para no dejar el repositorio sin remotos. «De red» quiere decir que la dirección de cada remoto (`url` y
 `pushurl`) es `https://`, `http://`, `ssh://`, `git://` o `usuario@servidor:ruta` hacia **otra** computadora; una
 **ruta de tu computadora** (`./algo`, `../r`, `C:/r`, `file://…`) **no**, ni un servidor que sea esta misma
 computadora (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0` o su nombre, también con `.local`): ahí `git push` correría
-los ganchos de un repositorio de aquí, fuera de toda caja. Y una rama sólo puede apuntar (`remote`, `pushremote`) a un remoto definido en ese mismo archivo, nunca a
+los ganchos de un repositorio de aquí, fuera de toda caja. (Lo que el puente **no** reconoce como local: un nombre de
+internet que apunta a 127.0.0.1, como `lvh.me` o `nip.io`, y la dirección de tu computadora en tu red, como
+`192.168.1.20`; para no preguntar a la red cada vez, esos no se revisan.) Y una rama sólo puede apuntar (`remote`, `pushremote`) a un remoto definido en ese mismo archivo, nunca a
 «.» ni a una ruta. Si cambió en cualquier otra cosa (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
 `core.pager`, `core.editor`, los `uploadpack`/`receivepack`/`proxy` de un remoto, `http.*`, `credential.*`,
 `url.*.insteadOf`, alias, filtros, `include`…), o en algo que el puente no entiende, va a cuarentena: devuélvelo a mano
