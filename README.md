@@ -135,8 +135,9 @@ configuración, y lo abre sin terminal. En segundo plano escribe lo que haría e
 carpeta de configuración; nunca tokens ni llaves) y se cierra solo tras 12 horas sin pedidos. Para cerrarlo:
 `obed-puente espejo --parar`. `obed-puente diagnostico` dice si está abierto.
 
-Sólo puede haber uno abierto por computadora (un segundo se niega). Corre dos pedidos a la vez como mucho; si llegan
-más, esperan su turno (hasta cuatro).
+Sólo puede haber uno abierto por computadora (un segundo se niega). En la misma carpeta de trabajo corre **un pedido a
+la vez** (así la revisión de la configuración de uno no ve a medias lo que escribe el otro); los demás esperan su turno
+(hasta cuatro) y la terminal lo dice.
 
 El puente **no abre ningún puerto**: es él quien sale hacia DeBiens y le pregunta si hay algo que hacer. DeBiens
 nunca llama a tu computadora.
@@ -183,8 +184,10 @@ porque lo que apruebas tiene que ser lo que corre. Contestas:
 - **No**: tu asistente sabe que no lo permitiste y sigue sin eso.
 
 Sin respuesta en 15 minutos, es «No». El puente lo niega **sin preguntar** si el pedido no se puede enseñar tal cual:
-si pasa de 20,000 caracteres, si lleva algo que el puente reconoce como credencial (de la lista de arriba) o si lleva
-caracteres que no se ven (de control, de ancho cero o que voltean el texto). Te lo dice en la terminal.
+si pasa de 20,000 caracteres, si lleva algo que el puente reconoce como credencial (de la lista de arriba: también un
+`NOMBRE_KEY=…` o un `password: …`) o si lleva caracteres que no se ven (de control, de ancho cero, que voltean el texto,
+etiquetas, rellenos o el blanco de braille: la misma lista que usa DeBiens, y en la duda, se niega). Te lo dice en la
+terminal, y tu asistente sabe por sus reglas que un comando con un secreto se niega.
 
 Lo que **no** te pregunta: cambiar archivos **dentro** de la carpeta de trabajo, usar las herramientas de DeBiens (y
 lo de dinero o estado igual espera tu clic en *Para confirmar*) y, con los comandos encendidos, los comandos que
@@ -203,12 +206,25 @@ configuración de los asistentes en la carpeta (la misma lista que niegan las he
 reciente: si el tuyo no tiene alguna de estas opciones, el pedido termina diciéndote que lo actualices
 (`claude update`).
 
-**La cuarentena.** Antes de cada pedido, el puente anota qué configuración de asistentes hay en tu carpeta de trabajo
-(`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.vscode/`, `.mcp.json`… la lista de abajo, en cualquier nivel); al
-terminar, lo que tu asistente (Claude Code o Codex) creó o cambió ahí lo **mueve** a
-`.puente-obed-cuarentena/<fecha>/`, con un nombre que ya no tiene efecto (`….cuarentena`) y sin borrar ni pisar
-nada, y te lo dice en DeBiens. Si era un archivo de reglas (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), vuelve a poner las
-reglas de Obed. Así nada de lo que deje un pedido le da órdenes al siguiente, ni a tu asistente en la terminal.
+**La cuarentena.** El puente lleva una foto de la configuración de asistentes que hay en tu carpeta de trabajo
+(`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.vscode/`, `.mcp.json`… la lista de abajo, en cualquier nivel, y
+también los ganchos `.git/hooks/` y la configuración `.git/config` de git, que corren solos): de cada archivo, su tamaño,
+sus fechas y una huella de su contenido (cambiar el contenido sin cambiar el tamaño ni la fecha no la engaña). Lo que
+tu asistente (Claude Code o Codex) cree o cambie ahí lo **mueve** al terminar a `.puente-obed-cuarentena/<fecha>/`, con
+un nombre que ya no tiene efecto (`….cuarentena`) y sin borrar ni pisar nada, y te lo dice en DeBiens. Si era un
+archivo de reglas (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), vuelve a poner las reglas de Obed. La foto se guarda en la
+configuración del puente (`espejo-fotos.json`) y se compara también **al empezar cada pedido y al abrir el chat**: si el
+puente se cerró a mitad de un pedido, o si algo cambió esa configuración entre un pedido y otro (también tú o tu
+editor, por ejemplo VS Code en `.vscode/`), va igual a cuarentena. Se recorre sin seguir enlaces: si una carpeta del
+camino se cambia por un enlace, el puente no lo sigue, no trae nada de fuera y te avisa.
+
+Si la carpeta de trabajo **no se puede revisar entera** (más de 100,000 archivos y carpetas, más de 24 niveles, o una
+carpeta que no se deja leer), o algo no se pudo poner en cuarentena, **el chat no corre pedidos** hasta que lo
+arregles (te lo dice en DeBiens y en la terminal): por eso conviene una carpeta de trabajo sólo para DeBiens, sin
+proyectos grandes dentro.
+
+Esto reduce mucho que lo que deje un pedido le dé órdenes al siguiente (o a tu asistente en la terminal), pero no lo
+garantiza: el puente sólo vigila los nombres de esa lista, y lo demás de la carpeta es tuyo y de tu asistente.
 
 **Comandos: ninguno (recomendado) o con tu permiso.** Por omisión el chat **no deja correr comandos ni abrir
 páginas**: tu asistente lee y escribe en tu carpeta de trabajo y usa DeBiens (que también genera documentos, como el
@@ -238,8 +254,8 @@ dentro de la carpeta de trabajo** y sus comandos corren en su caja de arena, sin
 permiso (el puente te lo recuerda al empezar cada conversación) y por eso **sólo se ofrece con los comandos
 encendidos**: si DeBiens manda un pedido para Codex con los comandos apagados, el puente lo rechaza.
 
-Codex también lee su propia configuración (`~/.codex/config.toml`, o la de `$CODEX_HOME`). Si ahí le das más de lo
-que el chat permite —**otros servidores MCP** además de `debiens`, **más carpetas para escribir**
+Codex también lee su propia configuración (`~/.codex/config.toml`, o la de `$CODEX_HOME`) y la del proyecto, dentro
+de la carpeta de trabajo (`.codex/config.toml`). Si en alguna le das más de lo que el chat permite —**otros servidores MCP** además de `debiens`, **más carpetas para escribir**
 (`writable_roots`), **internet para sus comandos** (`network_access = true`) o **acceso total**
 (`sandbox_mode = "danger-full-access"`, también en el perfil activo)—, o si el puente no la puede revisar (un archivo
 que no se entiende, o un Python anterior a 3.11, que no trae con qué leerla), Codex no se ofrece en el chat y un pedido
