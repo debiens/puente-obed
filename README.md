@@ -75,11 +75,11 @@ El instalador:
 8. Termina diciéndote, en amarillo, lo que quedó pendiente.
 
 **Qué versión se instala.** Cada instalador lleva fija la **versión publicada** que instala (una etiqueta del
-repositorio, por ejemplo `v0.1.0`), nunca «lo último» de una rama: así sabes exactamente qué tienes.
+repositorio, por ejemplo `v0.2.0`), nunca «lo último» de una rama: así sabes exactamente qué tienes.
 
 Una etiqueta de GitHub **se puede mover** (quien administre el repositorio puede volver a apuntarla a otro commit).
 Para comprobar que la etiqueta apunta al commit publicado: `git ls-remote https://github.com/debiens/puente-obed
-refs/tags/v0.1.0` y compara el número con el de la nota de la versión. Para fijarlo del todo, los instaladores
+refs/tags/v0.2.0` y compara el número con el de la nota de la versión. Para fijarlo del todo, los instaladores
 tienen una variable `COMMIT` (vacía por omisión): con el número completo del commit, se instala ese commit exacto y
 no la etiqueta.
 
@@ -112,6 +112,81 @@ Abre tu asistente **dentro de la carpeta de trabajo** y pídele, por ejemplo:
 
 Lo que tu asistente quiera escribir de dinero o estado lo confirmas tú en DeBiens, en *Para confirmar*.
 
+## El chat de Obed en DeBiens
+
+Con `obed-puente espejo` abierto, **la ventana de Obed en DeBiens maneja a tu asistente en esta computadora**
+(Claude Code; Codex también). Tú escribes en DeBiens; tu asistente trabaja aquí, en tu carpeta de trabajo y con tu
+cuenta; y en DeBiens ves lo que va diciendo y haciendo, paso por paso.
+
+**Cómo se usa.**
+
+1. La computadora tiene que estar conectada (*Conectar esta computadora*) y con su carpeta de trabajo elegida.
+2. En una terminal: `obed-puente espejo`. Dice «Conectado con DeBiens. Esperando pedidos de la ventana de Obed…
+   (Ctrl+C para salir)». Déjala abierta.
+3. Escribe en la ventana de Obed en DeBiens. En la terminal verás «▶ Pedido: …» cuando empieza y «■ Terminado»
+   cuando acaba.
+4. Para cerrar: **Ctrl+C**. Lo que esté corriendo se detiene y DeBiens marca esta computadora fuera de línea.
+
+Sólo puede haber uno abierto por computadora (un segundo se niega). Corre dos pedidos a la vez como mucho; si llegan
+más, esperan su turno (hasta cuatro).
+
+El puente **no abre ningún puerto**: es él quien sale hacia DeBiens y le pregunta si hay algo que hacer. DeBiens
+nunca llama a tu computadora.
+
+**Las dos maneras.**
+
+- **Con tu suscripción.** Tu asistente usa la sesión que abriste con tu cuenta (entrar con `claude`, o
+  `codex login`). Para que no use otra cosa, el puente le quita del entorno cualquier llave de API
+  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_AUTH_TOKEN`).
+- **Con tu llave de API.** Guárdala una vez: `obed-puente llave anthropic` (para Claude Code) u
+  `obed-puente llave openai` (para Codex). Te la pide sin que se vea en pantalla, revisa que tenga la forma de una
+  llave y la guarda donde vive el vínculo: el llavero del sistema (o el archivo protegido, si conectaste con
+  `--guardar-en-archivo`). Sólo se pone en el entorno de tu asistente mientras corre un pedido.
+  `obed-puente llave anthropic --quitar` la borra. `obed-puente diagnostico` dice si está guardada, nunca la llave.
+
+**Lo que nunca sale de tu computadora.** La sesión de tu asistente, tu llave de API y el vínculo con DeBiens. Antes de
+mandar cualquier texto a DeBiens, el puente cambia por «‹oculto›» todo lo que parezca una credencial: tu llave, los
+tokens del vínculo, llaves de Anthropic (`sk-ant-…`) y de OpenAI (`sk-…`), tokens de DeBiens, de GitHub y de Slack,
+llaves de AWS, llaves privadas, y cualquier cadena larga de letras y números mezclados (por eso un código largo, como
+un hash, también sale oculto). DeBiens tampoco recibe el número de la conversación de tu asistente.
+
+**Lo que sí ve DeBiens.** Lo que tu asistente dice, cada paso que da (por ejemplo «Leer reportes/octubre.md» o
+«Correr: ls») y un resumen de lo que le devolvió (hasta 4,000 caracteres por paso). Es decir: **si tu asistente lee
+un archivo o corre un comando, el principio de lo que leyó o de lo que contestó el comando se ve en DeBiens.** Lo
+de la carpeta de trabajo es tuyo; no le pidas a tu asistente que lea en el chat lo que no quieras ver ahí.
+
+**Los permisos.** Claude Code pide permiso para lo que en la terminal te preguntaría (correr un comando, tocar algo
+fuera de la carpeta, entrar a una página). La pregunta aparece en DeBiens **con el pedido entero**: el comando
+completo y cada dato que lleva (incluido si pide salir de su aislamiento). Contestas:
+
+- **Permitir**: sólo esta vez.
+- **Siempre en este chat**: para un comando, sólo ese mismo comando exacto; para lo demás, esa herramienta.
+- **No**: tu asistente sabe que no lo permitiste y sigue sin eso.
+
+Sin respuesta en 15 minutos, es «No». Si el pedido es tan largo que no se puede enseñar entero (más de 20,000
+caracteres), el puente lo niega sin preguntar. Sin preguntar, tu asistente sólo puede **cambiar archivos dentro de la
+carpeta de trabajo** y **usar las herramientas de DeBiens** (y lo de dinero o estado igual espera tu clic en
+*Para confirmar*).
+
+**Detener.** El botón *Detener* de DeBiens es como pulsar Esc en la terminal: tu asistente corta lo que hace. Si a
+los 5 segundos no paró, el puente lo cierra junto con todo lo que había lanzado. Lo hecho hasta ahí queda.
+
+**Cómo se sigue una conversación.** Cada chat de DeBiens es una conversación de tu asistente: el siguiente mensaje
+del mismo chat sigue donde se quedó (`--resume`). Qué conversación va con qué chat lo anota el puente **en esta
+computadora** (en su carpeta de configuración, `espejo-sesiones.json`, las últimas 500). Si cambiaste la carpeta de
+trabajo o de asistente, empieza una conversación nueva y te lo dice («Tu asistente empieza sin recordar lo anterior:
+cambió la carpeta.»). Una conversación de Claude Code también la puedes seguir en la terminal, dentro de la carpeta:
+`claude --resume`.
+
+**Codex.** Codex no pide permisos: corre con `--sandbox workspace-write`, o sea que **sólo puede cambiar archivos
+dentro de la carpeta de trabajo** y sus comandos corren en su caja de arena (sin internet, salvo que tú lo hayas
+cambiado en su configuración). Por eso no verás botones de permiso; el puente te lo recuerda al empezar cada
+conversación.
+
+**Si se va el internet.** El puente vuelve a intentar solo (cada vez espera más, hasta un minuto). Si pasan cinco
+minutos sin poder mandarle a DeBiens lo que hace tu asistente, lo detiene: no tiene caso que trabaje si no lo puedes
+ver ni detener.
+
 ## Los comandos
 
 | Comando | Qué hace |
@@ -123,6 +198,8 @@ Lo que tu asistente quiera escribir de dinero o estado lo confirmas tú en DeBie
 | `obed-puente desvincular` | Desconecta esta computadora (DeBiens la revoca y se borra del llavero). |
 | `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. |
 | `obed-puente mcp` | El servidor MCP local. Lo arranca tu asistente; tú no lo corres. |
+| `obed-puente espejo` | El chat de Obed en DeBiens maneja a tu asistente en esta computadora. Ctrl+C lo cierra. |
+| `obed-puente llave anthropic` (u `openai`) | Guarda tu llave de API para la manera «con tu llave». `--quitar` la borra. |
 
 ## Con qué asistentes funciona
 
@@ -222,6 +299,12 @@ el de tu cuenta y la ruta de tu carpeta (con `~` en vez de tu carpeta personal).
 - **Lo que el puente no puede impedir.** Tu asistente corre como tú en tu computadora: si le das permiso de correr
   comandos, puede leer lo que tú puedes leer, incluido el llavero de tu sesión. Por eso las escrituras de dinero o
   estado se confirman en DeBiens, y por eso conviene darle a tu asistente sólo los permisos que necesita.
+- **El chat de Obed en tu computadora (`espejo`).** Mientras está abierto, quien use **tu sesión de DeBiens** puede
+  pedirle cosas a tu asistente y contestar sus permisos: cuida tu sesión (cierra la de las computadoras que no son
+  tuyas) y cierra `espejo` cuando no lo uses. El asistente se lanza sin ventana y sin pasar por una terminal de
+  comandos: el texto que escribes va por su entrada, nunca como parte de una orden, y en Windows un asistente
+  instalado como `.cmd` no se lanza si alguna ruta lleva caracteres que cmd interpreta (`& | < > ^ % ! " ( )`).
+  Cada pedido corre en su propio grupo de procesos, para que *Detener* cierre también lo que lanzó.
 - **De dónde viene lo que se instala.** uv, del instalador oficial de Astral (o winget/Homebrew); el puente, de la
   etiqueta de una versión publicada de este repositorio, por HTTPS. Su única dependencia directa es `keyring`, que a
   su vez trae las suyas: `jaraco.classes`, `jaraco.functools` y `jaraco.context` en todos los sistemas;
@@ -237,10 +320,12 @@ el de tu cuenta y la ruta de tu carpeta (con `~` en vez de tu carpeta personal).
 python3 -m unittest discover -s tests -t .
 ```
 
-Las pruebas usan sólo la biblioteca estándar (un DeBiens falso en `tests/falsos.py`, un llavero en memoria) y no
-abren ventanas. Cubren la carpeta (rutas, enlaces, carreras, vínculos duros, tipos), el botón, el registro en los
-asistentes, el inicio de sesión de punta a punta, la renovación con varios procesos a la vez, el reenvío al MCP y las
-descargas.
+Las pruebas usan sólo la biblioteca estándar (un DeBiens falso en `tests/falsos.py`, un llavero en memoria y dos
+asistentes falsos en `tests/asistente_falso.py`, que hablan como Claude Code y como Codex sin llamar a ningún modelo)
+y no abren ventanas. Cubren la carpeta (rutas, enlaces, carreras, vínculos duros, tipos), el botón, el registro en los
+asistentes, el inicio de sesión de punta a punta, la renovación con varios procesos a la vez, el reenvío al MCP, las
+descargas y el chat de Obed (un pedido de punta a punta, permisos, Detener, seguir la conversación, las dos maneras,
+lo que se oculta y los topes).
 
 La estructura:
 
@@ -254,10 +339,11 @@ La estructura:
 | `src/puente_obed/asistentes.py` | Registrar el MCP en cada asistente y las reglas de la carpeta. |
 | `src/puente_obed/llavero.py` | Dónde se guarda el vínculo. |
 | `src/puente_obed/windows.py` | Lo de Windows: abrir por handle y comprobar dónde quedó lo abierto. |
+| `src/puente_obed/espejo.py` | El chat de Obed en DeBiens: la espera larga, los turnos, los permisos y los lotes. |
+| `src/puente_obed/lanzador.py` | Lanzar Claude Code o Codex sin ventana y hablar con él por sus tubos. |
+| `src/puente_obed/traduccion.py` | De lo que dice el asistente a los eventos que acepta DeBiens, con sus topes. |
+| `src/puente_obed/ocultar.py` | Lo que nunca sale: credenciales cambiadas por «‹oculto›». |
 | `instaladores/` | Los instaladores de doble clic. |
-
-Lo que viene: el **espejo** (ver en DeBiens, en vivo, lo que hace tu asistente) será un comando más del puente que
-**sale** hacia DeBiens; DeBiens nunca llama a tu computadora.
 
 ## Licencia
 
