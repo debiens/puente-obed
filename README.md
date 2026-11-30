@@ -153,10 +153,20 @@ nunca llama a tu computadora.
   `obed-puente llave anthropic --quitar` la borra. `obed-puente diagnostico` dice si está guardada, nunca la llave.
 
 **Lo que nunca sale de tu computadora.** La sesión de tu asistente, tu llave de API y el vínculo con DeBiens. Antes de
-mandar cualquier texto a DeBiens, el puente cambia por «‹oculto›» todo lo que parezca una credencial: tu llave, los
-tokens del vínculo, llaves de Anthropic (`sk-ant-…`) y de OpenAI (`sk-…`), tokens de DeBiens, de GitHub y de Slack,
-llaves de AWS, llaves privadas, y cualquier cadena larga de letras y números mezclados (por eso un código largo, como
-un hash, también sale oculto). DeBiens tampoco recibe el número de la conversación de tu asistente.
+mandar a DeBiens lo que tu asistente dice y hace, el puente cambia por «‹oculto›» lo que **reconoce** como credencial:
+
+- lo que conoce por su valor exacto: tus llaves guardadas con `obed-puente llave` (aunque uses la suscripción), los
+  tokens del vínculo y los de la sesión de tus asistentes en esta computadora (`auth.json` de Codex y
+  `.credentials.json` de Claude Code);
+- lo que tiene forma de credencial: llaves de Anthropic (`sk-ant-…`), de OpenAI (`sk-…`), de Google (`AIza…`) y de AWS
+  (`AKIA…`); tokens de DeBiens, de GitHub, de GitLab (`glpat-`), de Slack, de npm (`npm_`), de Hugging Face (`hf_`) y
+  de SendGrid (`SG.…`); JWT; llaves privadas; `"access_token": "…"` (y refresh e id); `NOMBRE_KEY=valor` (y TOKEN,
+  SECRET, PASSWORD, PASSWD; en minúsculas, password, secret, api_key y parecidos); el usuario y la clave dentro de una
+  dirección (`https://usuario:clave@…`); y cualquier cadena larga de letras y números mezclados (por eso un código
+  largo, como un hash, también sale oculto).
+
+Lo que no tenga ninguna de esas formas no se reconoce: no le pidas a tu asistente que lea en el chat un archivo con
+secretos. DeBiens tampoco recibe el número de la conversación de tu asistente.
 
 **Lo que sí ve DeBiens.** Lo que tu asistente dice, cada paso que da (por ejemplo «Leer reportes/octubre.md» o
 «Correr: ls») y un resumen de lo que le devolvió (hasta 4,000 caracteres por paso). Es decir: **si tu asistente lee
@@ -164,37 +174,57 @@ un archivo o corre un comando, el principio de lo que leyó o de lo que contest�
 de la carpeta de trabajo es tuyo; no le pidas a tu asistente que lea en el chat lo que no quieras ver ahí.
 
 **Los permisos.** Claude Code pide permiso para lo que en la terminal te preguntaría (correr un comando, tocar algo
-fuera de la carpeta, entrar a una página). La pregunta aparece en DeBiens **con el pedido entero**: el comando
-completo y cada dato que lleva (incluido si pide salir de su aislamiento). Contestas:
+fuera de la carpeta, entrar a una página). La pregunta aparece en DeBiens **con el pedido entero y tal cual**: el
+comando completo y cada dato que lleva (incluido si pide salir de su aislamiento); en un permiso no se oculta nada,
+porque lo que apruebas tiene que ser lo que corre. Contestas:
 
 - **Permitir**: sólo esta vez.
-- **Siempre en este chat**: para un comando, sólo ese mismo comando exacto; para lo demás, esa herramienta.
+- **Siempre en este chat**: para lo que no es un comando, esa herramienta. Para un comando no se ofrece.
 - **No**: tu asistente sabe que no lo permitiste y sigue sin eso.
 
-Sin respuesta en 15 minutos, es «No». Si el pedido es tan largo que no se puede enseñar entero (más de 20,000
-caracteres), el puente lo niega sin preguntar. Sin preguntar, tu asistente sólo puede **cambiar archivos dentro de la
-carpeta de trabajo** y **usar las herramientas de DeBiens** (y lo de dinero o estado igual espera tu clic en
-*Para confirmar*).
+Sin respuesta en 15 minutos, es «No». El puente lo niega **sin preguntar** si el pedido no se puede enseñar tal cual:
+si pasa de 20,000 caracteres, si lleva algo que el puente reconoce como credencial (de la lista de arriba) o si lleva
+caracteres que no se ven (de control, de ancho cero o que voltean el texto). Te lo dice en la terminal.
+
+Lo que **no** te pregunta: cambiar archivos **dentro** de la carpeta de trabajo, usar las herramientas de DeBiens (y
+lo de dinero o estado igual espera tu clic en *Para confirmar*) y, con los comandos encendidos, los comandos que
+Claude Code da por seguros: los de sólo leer (como `ls` o `cat`) y los de archivos dentro de la carpeta (como `mkdir`
+o `cp`).
 
 **El modo restringido de Claude Code.** El puente lanza tu Claude Code, sin modificarlo, en su modo restringido
 (`--restricted`): sus herramientas de archivos quedan **dentro de la carpeta de trabajo**, no carga la configuración de
 tu usuario ni la que haya en la carpeta (así, un archivo de configuración o unos ganchos que un pedido anterior
 hubiera dejado en la carpeta no corren solos en el siguiente), y escribir configuración, git o herramientas también te
 pide permiso en DeBiens. Las reglas de Obed para el chat van aparte, en la carpeta de configuración del puente
-(`espejo-reglas.md`), no en la carpeta de trabajo, donde tu asistente escribe. Hace falta un Claude Code reciente: si
-el tuyo no tiene el modo restringido, el pedido termina diciéndote que lo actualices (`claude update`).
+(`espejo-reglas.md`), no en la carpeta de trabajo, donde tu asistente escribe. Además va sin habilidades ni comandos
+«/» (`--disable-slash-commands`: un pedido que empieza con «/» es sólo texto) y con prohibido escribir la
+configuración de los asistentes en la carpeta (la misma lista que niegan las herramientas de carpeta, con
+`--disallowedTools` y con un archivo de `--settings` en la configuración del puente). Hace falta un Claude Code
+reciente: si el tuyo no tiene alguna de estas opciones, el pedido termina diciéndote que lo actualices
+(`claude update`).
+
+**La cuarentena.** Antes de cada pedido, el puente anota qué configuración de asistentes hay en tu carpeta de trabajo
+(`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.vscode/`, `.mcp.json`… la lista de abajo, en cualquier nivel); al
+terminar, lo que tu asistente (Claude Code o Codex) creó o cambió ahí lo **mueve** a
+`.puente-obed-cuarentena/<fecha>/`, con un nombre que ya no tiene efecto (`….cuarentena`) y sin borrar ni pisar
+nada, y te lo dice en DeBiens. Si era un archivo de reglas (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), vuelve a poner las
+reglas de Obed. Así nada de lo que deje un pedido le da órdenes al siguiente, ni a tu asistente en la terminal.
 
 **Comandos: ninguno (recomendado) o con tu permiso.** Por omisión el chat **no deja correr comandos ni abrir
 páginas**: tu asistente lee y escribe en tu carpeta de trabajo y usa DeBiens (que también genera documentos, como el
 Reporte al Comité o un estado de cuenta, y el puente los baja a tu carpeta). Si los necesitas (por ejemplo, para que haga
-un Excel o un PDF con código), se encienden **aquí, en tu computadora**: `obed-puente comandos si`. Entonces **cada
-comando y cada página te pide permiso en DeBiens**, y Codex se ofrece (él no pregunta: corre los suyos en su caja de
-arena). `obed-puente comandos no` los apaga; `obed-puente comandos` dice cómo están; `obed-puente espejo --sin-comandos`
+un Excel o un PDF con código), se encienden **aquí, en tu computadora**: `obed-puente comandos si`. Entonces los comandos y
+las páginas te piden permiso en DeBiens (salvo los que Claude Code da por seguros, de arriba), y Codex se ofrece (él
+no pregunta: corre los suyos en su caja de arena). `obed-puente comandos no` los apaga; `obed-puente comandos` dice cómo están; `obed-puente espejo --sin-comandos`
 los apaga sólo esa vez. Por qué se encienden aquí y no en DeBiens: quien se hiciera de tu sesión de DeBiens podría
 pedirle cosas a tu asistente y contestar sus permisos; sin comandos, lo más que alcanza es tu carpeta de trabajo.
 
 **Detener.** El botón *Detener* de DeBiens es como pulsar Esc en la terminal: tu asistente corta lo que hace. Si a
-los 5 segundos no paró, el puente lo cierra junto con todo lo que había lanzado. Lo hecho hasta ahí queda.
+los 5 segundos no paró, el puente lo cierra junto con todo lo que había lanzado. Lo hecho hasta ahí queda. Y cuando tu
+asistente termina (detenido o no), en macOS y Linux el puente cierra también lo que él haya dejado corriendo (su grupo
+de procesos); si algo se escapó del grupo y no suelta la salida, el puente deja de esperarlo a los 10 segundos.
+**En Windows** esto último todavía no: lo que tu asistente deje corriendo al terminar sigue vivo (se cerraría con un
+*Job Object*, que el puente aún no usa); *Detener* sí cierra el árbol mientras tu asistente sigue vivo.
 
 **Cómo se sigue una conversación.** Cada chat de DeBiens es una conversación de tu asistente: el siguiente mensaje
 del mismo chat sigue donde se quedó (`--resume`). Qué conversación va con qué chat lo anota el puente **en esta
@@ -204,9 +234,16 @@ cambió la carpeta.»). Una conversación de Claude Code también la puedes segu
 `claude --resume`.
 
 **Codex.** Codex no pide permisos: corre con `--sandbox workspace-write`, o sea que **sólo puede cambiar archivos
-dentro de la carpeta de trabajo** y sus comandos corren en su caja de arena (sin internet, salvo que tú lo hayas
-cambiado en su configuración). Por eso no verás botones de permiso; el puente te lo recuerda al empezar cada
-conversación.
+dentro de la carpeta de trabajo** y sus comandos corren en su caja de arena, sin internet. Por eso no verás botones de
+permiso (el puente te lo recuerda al empezar cada conversación) y por eso **sólo se ofrece con los comandos
+encendidos**: si DeBiens manda un pedido para Codex con los comandos apagados, el puente lo rechaza.
+
+Codex también lee su propia configuración (`~/.codex/config.toml`, o la de `$CODEX_HOME`). Si ahí le das más de lo
+que el chat permite —**otros servidores MCP** además de `debiens`, **más carpetas para escribir**
+(`writable_roots`), **internet para sus comandos** (`network_access = true`) o **acceso total**
+(`sandbox_mode = "danger-full-access"`, también en el perfil activo)—, o si el puente no la puede revisar (un archivo
+que no se entiende, o un Python anterior a 3.11, que no trae con qué leerla), Codex no se ofrece en el chat y un pedido
+para él se rechaza diciendo por qué. Codex en tu terminal sigue igual.
 
 **Si se va el internet.** El puente vuelve a intentar solo (cada vez espera más, hasta un minuto). Si pasan cinco
 minutos sin poder mandarle a DeBiens lo que hace tu asistente, lo detiene: no tiene caso que trabaje si no lo puedes
@@ -226,8 +263,6 @@ ver ni detener.
 | `obed-puente comandos si\|no` | Si el chat de Obed deja correr comandos y abrir páginas aquí (por omisión, no). Sin valor, dice cómo están. |
 | `obed-puente llave anthropic\|openai` | Guarda tu llave de API (para «con tu llave») en el llavero; `--quitar` la borra. Nunca se imprime ni va a DeBiens. |
 | `obed-puente mcp` | El servidor MCP local. Lo arranca tu asistente; tú no lo corres. |
-| `obed-puente espejo` | El chat de Obed en DeBiens maneja a tu asistente en esta computadora. Ctrl+C lo cierra. |
-| `obed-puente llave anthropic` (u `openai`) | Guarda tu llave de API para la manera «con tu llave». `--quitar` la borra. |
 
 ## Con qué asistentes funciona
 
@@ -292,7 +327,7 @@ el de tu cuenta y la ruta de tu carpeta (con `~` en vez de tu carpeta personal).
   `AGENT.md`, `GEMINI.md`, `QWEN.md`, `CRUSH.md`, `WARP.md`, `CONVENTIONS.md`, `copilot-instructions.md`,
   `.goosehints`, `.cursorrules`, `.windsurfrules`, `opencode.json`, `opencode.jsonc`, `crush.json`, `.mcp.json`,
   `mcp.json`, `settings.json`, `settings.local.json`, `config.toml`, `claude_desktop_config.json`, las carpetas
-  `.claude`, `.codex`, `.gemini`, `.qwen`, `.crush`, `.kiro`, `.continue`, `.github` y `.cursor`, y cualquier
+  `.claude`, `.codex`, `.gemini`, `.qwen`, `.crush`, `.kiro`, `.continue`, `.github`, `.cursor` y `.vscode`, y cualquier
   `.json`, `.jsonc` o `.toml` con «mcp» en el nombre), en cualquier nivel y sin distinguir mayúsculas. En macOS y
   Linux se camina la ruta **desde la raíz del disco** sin seguir enlaces simbólicos (`O_NOFOLLOW` con descriptores):
   un enlace que aparezca dentro de la carpeta, o que alguien ponga en lugar de la carpeta misma, no saca a nadie. En
