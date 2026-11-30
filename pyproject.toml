@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "puente-obed"
+version = "0.1.0"
+description = "Puente de Obed: conecta tu asistente de terminal con DeBiens y le da una carpeta de trabajo."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "DeBiens" }]
+dependencies = ["keyring>=24"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+obed-puente = "puente_obed.cli:main"
+
+[project.urls]
+"Código" = "https://github.com/debiens/puente-obed"
+
+[tool.setuptools.packages.find]
+where = ["src"]

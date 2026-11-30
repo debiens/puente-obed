@@ -1,0 +1,286 @@
+"""Lo que hace cada comando (menos `instalar`, que vive en instalar.py)."""
+
+from __future__ import annotations
+
+import os
+import platform
+import sys
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+
+from puente_obed import VERSION, asistentes, dialogos, manejador
+from puente_obed import config as cfgmod
+from puente_obed import llavero, oauth
+from puente_obed.candado import Candado, CandadoOcupado
+from puente_obed.carpeta import Carpeta, ErrorCarpeta, validar_raiz
+from puente_obed.descargas import origenes_permitidos
+from puente_obed.herramientas import Herramientas
+from puente_obed.red import ErrorRed
+from puente_obed.remoto import ErrorRemoto, Remoto, metadatos_del_puente
+from puente_obed.servidor import ServidorLocal
+
+TITULO = "Puente de Obed"
+
+
+def amarillo(texto: str) -> str:
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return texto
+    if sys.platform == "win32":  # pragma: no cover - enciende los colores de la consola de Windows
+        os.system("")
+    return f"\033[33m{texto}\033[0m"
+
+
+def _fecha(v: object) -> str:
+    if not isinstance(v, str) or not v:
+        return "—"
+    try:
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone().strftime("%d/%m/%Y")
+    except ValueError:
+        return v[:10]
+
+
+def texto_permiso(p: object) -> str:
+    return {"leer": "sólo leer", "escribir_con_tarjeta": "escribe con tarjeta (tú confirmas en DeBiens)"}.get(
+        str(p), str(p or "—"))
+
+
+def describir_vinculo(info: dict) -> str:
+    quien = str(info.get("persona") or "—")[:80]
+    cuenta = str(info.get("cuenta") or "")[:80]
+    return (f"de {quien}" + (f", en la cuenta {cuenta}" if cuenta else "")
+            + f", {texto_permiso(info.get('permiso'))}, vence el {_fecha(info.get('expira_at'))}")
+
+
+# ── La carpeta ────────────────────────────────────────────────────────────────
+
+def elegir_carpeta(ruta: str | None = None, *, ensayo: bool = False, confirmar=dialogos.confirmar,
+                   elegir=dialogos.elegir_carpeta, inicial: str | None = None) -> Path | None:
+    """Elige (con el selector del sistema si no viene la ruta), valida y pide «Sí, confío». None si no se eligió."""
+    if not ruta:
+        ruta = elegir("Elige la carpeta de trabajo de DeBiens (o crea una nueva)", inicial)
+    if not ruta:
+        return None
+    raiz = validar_raiz(ruta)
+    if not confirmar(TITULO, f"¿Confías en esta carpeta?\n\n{raiz}\n\nTu asistente podrá crear y leer documentos de "
+                             "DeBiens SÓLO dentro de ella. Nada fuera de ella."):
+        return None
+    if not ensayo:
+        raiz.mkdir(parents=True, exist_ok=True)
+    return raiz
+
+
+def cmd_carpeta(ruta: str | None) -> int:
+    cfg = cfgmod.leer_config()
+    if not ruta and cfg.carpeta:
+        print(f"Carpeta de trabajo de ahora: {cfg.carpeta}")
+    try:
+        raiz = elegir_carpeta(ruta, inicial=cfg.carpeta)
+    except ErrorCarpeta as e:
+        print(e)
+        return 1
+    if raiz is None:
+        print("No se cambió la carpeta.")
+        return 1
+    cfg.carpeta = str(raiz)
+    cfgmod.guardar_config(cfg)
+    for linea in asistentes.poner_reglas(raiz):
+        print("  " + linea)
+    print(f"Listo: la carpeta de trabajo es {raiz}. Reinicia tu asistente para que la tome.")
+    return 0
+
+
+# ── Conectar ─────────────────────────────────────────────────────────────────
+
+def cmd_conectar(*, solo_leer: bool = False, archivo: bool = False, abrir_navegador=webbrowser.open,
+                 avisar=print) -> tuple[int, str]:
+    """Devuelve (código, mensaje final)."""
+    cfg = cfgmod.leer_config()
+    if archivo and cfg.almacen != "archivo":
+        cfg.almacen = "archivo"
+        cfgmod.guardar_config(cfg)
+    almacen = llavero.almacen_de(cfg)
+    try:
+        oauth.conectar(cfg, almacen, abrir_navegador=abrir_navegador, avisar=avisar, solo_leer=solo_leer)
+    except (oauth.ErrorVinculo, llavero.SinLlavero, ErrorRed) as e:
+        return 1, f"No se conectó: {e}"
+    try:
+        info = Remoto(oauth.Sesion(cfg, almacen)).info_vinculo()
+    except (oauth.ErrorVinculo, ErrorRemoto, ErrorRed):
+        info = None
+    detalle = f" ({describir_vinculo(info)})" if info else ""
+    return 0, (f"Listo: esta computadora quedó conectada con DeBiens{detalle}. Reinicia tu asistente para que tome "
+               "las herramientas de DeBiens.")
+
+
+def cmd_desvincular(*, todo: bool = False) -> int:
+    cfg = cfgmod.leer_config()
+    almacen = llavero.almacen_de(cfg)
+    try:
+        cred = almacen.leer(cfg.origen)
+    except llavero.SinLlavero as e:
+        print(e)
+        return 1
+    if cred:
+        try:
+            ok = oauth.revocar(oauth.descubrir(cfg.origen), cred)
+        except (oauth.ErrorVinculo, ErrorRed):
+            ok = False
+        almacen.borrar(cfg.origen)
+        print("Vínculo borrado de esta computadora." + (" DeBiens ya lo revocó." if ok else
+              " No pude avisar a DeBiens: revócalo también en Configuración › Conexiones."))
+    else:
+        print("Esta computadora no tenía vínculo guardado.")
+    if todo:
+        for h in manejador.quitar():
+            print(f"Quitado: {h}")
+    return 0
+
+
+# ── El botón (lo que abre el sistema con debiens-puente://) ───────────────────
+
+def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
+              abrir_navegador=webbrowser.open, elegir=dialogos.elegir_carpeta) -> int:
+    accion = manejador.accion_del_enlace(url)
+    if accion is None:
+        avisar(TITULO, "Ese enlace no es del Puente de Obed. No hice nada.")
+        return 2
+    try:
+        cfg = cfgmod.leer_config()
+    except cfgmod.ErrorConfig as e:
+        avisar(TITULO, str(e))
+        return 1
+    try:
+        candado = Candado(cfgmod.asegurar_carpeta_config() / "abrir.lock", esperar=False)
+        candado.__enter__()
+    except CandadoOcupado:
+        avisar(TITULO, "Ya hay una conexión en curso en esta computadora. Termínala en tu navegador.")
+        return 3
+    try:
+        if accion == "carpeta":
+            raiz = elegir_carpeta(None, confirmar=confirmar, elegir=elegir, inicial=cfg.carpeta)
+            if raiz is None:
+                return 1
+            cfg.carpeta = str(raiz)
+            cfgmod.guardar_config(cfg)
+            asistentes.poner_reglas(raiz)
+            avisar(TITULO, f"Listo: la carpeta de trabajo es {raiz}.")
+            return 0
+        # conectar
+        equipo = cfgmod.nombre_equipo()
+        if not confirmar(TITULO, f"¿Conectar esta computadora ({equipo}) con DeBiens ({cfg.origen})?\n\nSe abrirá tu "
+                                 "navegador para que entres con tu cuenta y apruebes. Si tú no pulsaste «Conectar esta "
+                                 "computadora», contesta que no."):
+            return 1
+
+        def navegador(u: str) -> None:
+            if not abrir_navegador(u):
+                avisar(TITULO, f"No pude abrir el navegador. Copia esta dirección en él:\n\n{u}")
+
+        codigo, mensaje = cmd_conectar(abrir_navegador=navegador, avisar=lambda t: print(t, file=sys.stderr))
+        if codigo == 0 and not cfg.carpeta:
+            raiz = None
+            try:
+                raiz = elegir_carpeta(None, confirmar=confirmar, elegir=elegir)
+            except ErrorCarpeta as e:
+                avisar(TITULO, str(e))
+            if raiz is not None:
+                cfg = cfgmod.leer_config()
+                cfg.carpeta = str(raiz)
+                cfgmod.guardar_config(cfg)
+                asistentes.poner_reglas(raiz)
+        avisar(TITULO, mensaje)
+        return codigo
+    finally:
+        candado.__exit__(None, None, None)
+
+
+# ── El MCP local ─────────────────────────────────────────────────────────────
+
+def cmd_mcp(entrada=None, salida=None) -> int:
+    """Lo que lanzan los asistentes. Nada a stdout que no sea el protocolo."""
+    try:
+        cfg = cfgmod.leer_config()
+    except cfgmod.ErrorConfig as e:
+        print(f"[puente-obed] {e}", file=sys.stderr)
+        cfg = None
+    carpeta = None
+    if cfg and cfg.carpeta:
+        try:
+            carpeta = Carpeta(validar_raiz(cfg.carpeta))
+        except ErrorCarpeta as e:
+            print(f"[puente-obed] la carpeta de trabajo no se acepta: {e}", file=sys.stderr)
+    remoto = Remoto(oauth.Sesion(cfg, llavero.almacen_de(cfg))) if cfg else None
+    cache: dict = {}
+
+    def permitidos() -> set[str]:
+        if "p" not in cache:
+            cache["p"] = origenes_permitidos(metadatos_del_puente(cfg.origen).get("descargas"), cfg.origen)
+        return cache["p"]
+
+    nota = (f"Carpeta de trabajo de DeBiens en esta computadora: {carpeta.raiz}. Los documentos que hagas van ahí, con "
+            "las herramientas carpeta_guardar, carpeta_leer, carpeta_listar y descargar_documento (sólo tocan esa "
+            "carpeta).") if carpeta else "No hay carpeta de trabajo elegida: la persona la elige con «obed-puente carpeta»."
+    ServidorLocal(remoto, Herramientas(carpeta, permitidos), nota_carpeta=nota).correr(
+        entrada or sys.stdin.buffer, salida or sys.stdout.buffer)
+    return 0
+
+
+# ── Diagnóstico (lo que la persona le manda a soporte: sin llaves ni datos) ───
+
+def esquema_registrado() -> str:
+    if sys.platform == "win32":  # pragma: no cover
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{cfgmod.ESQUEMA}\shell\open\command"):
+                return "registrado"
+        except OSError:
+            return "NO registrado"
+    if sys.platform == "darwin":  # pragma: no cover
+        return "registrado" if manejador.RUTA_APP_MAC.exists() else "NO registrado"
+    return "registrado" if manejador._ruta_desktop().exists() else "NO registrado"
+
+
+def cmd_diagnostico() -> int:
+    print(f"Puente de Obed {VERSION}")
+    print(f"Python {platform.python_version()} · {cfgmod.sistema()} {platform.release()}")
+    print(f"Configuración: {cfgmod.casa_corta(cfgmod.carpeta_config())}")
+    try:
+        cfg = cfgmod.leer_config()
+    except cfgmod.ErrorConfig as e:
+        print(f"Configuración con problema: {e}")
+        return 1
+    print(f"Servidor: {cfg.origen}")
+    if cfg.carpeta:
+        existe = "existe" if os.path.isdir(cfg.carpeta) else "NO EXISTE"
+        print(f"Carpeta de trabajo: {cfgmod.casa_corta(cfg.carpeta)} ({existe})")
+    else:
+        print("Carpeta de trabajo: sin elegir")
+    print(f"Botón «Conectar esta computadora» (debiens-puente://): {esquema_registrado()}")
+    hay = asistentes.encontrar()
+    print("Asistentes: " + (", ".join(f"{asistentes.nombre_de(c)} ({cfgmod.casa_corta(r)})" for c, r in hay.items())
+                             or "ninguno encontrado"))
+    almacen = llavero.almacen_de(cfg)
+    try:
+        cred = almacen.leer(cfg.origen)
+        print(f"Credencial: en {almacen.descripcion}; {llavero.resumen(cred)}")
+    except llavero.SinLlavero as e:
+        print(f"Credencial: {e}")
+        return 1
+    if not cred:
+        print("Vínculo: esta computadora no está conectada (botón «Conectar esta computadora» u «obed-puente conectar»).")
+        return 0
+    remoto = Remoto(oauth.Sesion(cfg, almacen))
+    try:
+        info = remoto.info_vinculo()
+        if info:
+            print(f"Vínculo: válido, {describir_vinculo(info)}.")
+        else:
+            remoto.llamar("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                         "clientInfo": {"name": "puente-obed", "version": VERSION}})
+            print("Vínculo: válido (DeBiens contestó).")
+    except (oauth.ErrorVinculo, ErrorRemoto, ErrorRed) as e:
+        print(f"Vínculo: con problema: {e}")
+        return 1
+    return 0

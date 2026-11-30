@@ -1,0 +1,135 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import tests  # noqa: F401
+from puente_obed import acciones, cli, manejador
+from puente_obed import config as cfgmod
+
+
+class Enlace(unittest.TestCase):
+    def test_acciones(self):
+        A = manejador.accion_del_enlace
+        self.assertEqual(A("debiens-puente://conectar"), "conectar")
+        self.assertEqual(A("DEBIENS-PUENTE://Conectar/"), "conectar")
+        self.assertEqual(A("debiens-puente:conectar"), "conectar")
+        self.assertEqual(A("debiens-puente://carpeta"), "carpeta")
+        # Lo de más se ignora: la acción es lo único que se toma.
+        self.assertEqual(A("debiens-puente://conectar?servidor=https://malo.example#x"), "conectar")
+        for malo in ["debiens-puente://borrar", "debiens-puente://conectar/otra", "https://conectar",
+                     "debiens-puente://", "javascript:alert(1)", "debiens-puente://conectar" + "x" * 3000, None, ""]:
+            with self.subTest(malo=malo):
+                self.assertIsNone(A(malo))
+
+
+class Abrir(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["PUENTE_OBED_CONFIG"] = self.tmp.name
+        cfgmod.guardar_config(cfgmod.Config(servidor="https://app.debiens.com.mx"))
+        self.avisos = []
+
+    def tearDown(self):
+        os.environ.pop("PUENTE_OBED_CONFIG", None)
+        self.tmp.cleanup()
+
+    def avisar(self, t, x):
+        self.avisos.append(x)
+
+    def test_enlace_ajeno_no_hace_nada(self):
+        conf = mock.Mock(return_value=True)
+        with mock.patch.object(acciones, "cmd_conectar") as con:
+            self.assertEqual(acciones.cmd_abrir("debiens-puente://borrar-todo", confirmar=conf, avisar=self.avisar), 2)
+            con.assert_not_called()
+            conf.assert_not_called()
+
+    def test_sin_confirmacion_no_conecta(self):
+        with mock.patch.object(acciones, "cmd_conectar") as con:
+            r = acciones.cmd_abrir("debiens-puente://conectar?servidor=https://malo.example",
+                                   confirmar=lambda t, x: False, avisar=self.avisar)
+            self.assertEqual(r, 1)
+            con.assert_not_called()
+
+    def test_el_servidor_sale_de_la_config(self):
+        vistos = []
+        with mock.patch.object(acciones, "cmd_conectar", return_value=(0, "ok")) as con:
+            acciones.cmd_abrir("debiens-puente://conectar?servidor=https://malo.example",
+                               confirmar=lambda t, x: vistos.append(x) or True, avisar=self.avisar,
+                               elegir=lambda *a: None)
+            con.assert_called_once()
+        self.assertIn("https://app.debiens.com.mx", vistos[0])
+        self.assertNotIn("malo", " ".join(vistos))
+        self.assertEqual(cfgmod.leer_config().servidor, "https://app.debiens.com.mx")
+
+    def test_un_solo_flujo(self):
+        from puente_obed.candado import Candado
+
+        with Candado(Path(self.tmp.name) / "abrir.lock"):
+            with mock.patch.object(acciones, "cmd_conectar") as con:
+                r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: True, avisar=self.avisar)
+                self.assertEqual(r, 3)
+                con.assert_not_called()
+
+    def test_cli_abrir_ignora_opciones(self):
+        with mock.patch.object(acciones, "cmd_abrir", return_value=0) as ab:
+            cli.main(["abrir", "debiens-puente://conectar", "--servidor", "https://malo.example"])
+            ab.assert_called_once_with("debiens-puente://conectar")
+
+
+class Registro(unittest.TestCase):
+    def test_desktop(self):
+        texto = manejador.contenido_desktop(["/home/a b/.local/bin/obed-puente"])
+        self.assertIn('Exec="/home/a b/.local/bin/obed-puente" abrir %u', texto)
+        self.assertIn("MimeType=x-scheme-handler/debiens-puente;", texto)
+        raro = manejador._exec_desktop(['/x/"$HOME`%/p'])
+        self.assertEqual(raro, '"/x/\\\\"\\\\$HOME\\\\`%%/p" abrir %u')
+
+    def test_windows_y_mac(self):
+        self.assertEqual(manejador._cmd_windows([r"C:\Users\Ana\.local\bin\obed-puente.exe"]),
+                         r'"C:\Users\Ana\.local\bin\obed-puente.exe" abrir "%1"')
+        guion = manejador._applescript(['/Users/a/x"y/obed-puente'])
+        self.assertIn('quoted form of "/Users/a/x\\"y/obed-puente"', guion)
+        self.assertIn("quoted form of este_enlace", guion)
+
+    def test_registrar_linux_en_ensayo_y_de_verdad(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {"XDG_DATA_HOME": t}), \
+                mock.patch.object(manejador.shutil, "which", return_value=None), \
+                mock.patch.object(manejador.sys, "platform", "linux"):
+            hecho = manejador.registrar(["/x/obed-puente"], ensayo=True)
+            self.assertTrue(hecho)
+            self.assertFalse((Path(t) / "applications" / "debiens-puente.desktop").exists())
+            manejador.registrar(["/x/obed-puente"])
+            self.assertTrue((Path(t) / "applications" / "debiens-puente.desktop").exists())
+            manejador.quitar()
+            self.assertFalse((Path(t) / "applications" / "debiens-puente.desktop").exists())
+
+
+class Config(unittest.TestCase):
+    def test_origen(self):
+        N = cfgmod.normalizar_origen
+        self.assertEqual(N("https://app.debiens.com.mx/"), "https://app.debiens.com.mx")
+        self.assertEqual(N("HTTPS://App.DeBiens.com.mx:443"), "https://app.debiens.com.mx")
+        self.assertEqual(N("http://127.0.0.1:3000"), "http://127.0.0.1:3000")
+        for malo in ["http://app.debiens.com.mx", "https://a@b.com", "https://b.com/ruta", "https://b.com?x=1",
+                     "ftp://b.com", "b.com", "https://", "javascript:x", "https://b.com#f"]:
+            with self.subTest(malo=malo):
+                with self.assertRaises(cfgmod.ErrorConfig):
+                    N(malo)
+
+    def test_equipo(self):
+        self.assertEqual(cfgmod.nombre_equipo("LAPTOP-Ana<script>"), "LAPTOP-Anascript")
+        self.assertEqual(cfgmod.nombre_equipo("../../"), "equipo")
+        self.assertLessEqual(len(cfgmod.nombre_equipo("x" * 100)), 40)
+
+    def test_config_sin_secretos(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": t}):
+            cfgmod.guardar_config(cfgmod.Config(carpeta="/x"))
+            d = json.loads((Path(t) / "config.json").read_text())
+            self.assertEqual(set(d), {"servidor", "carpeta", "almacen"})
+
+
+if __name__ == "__main__":
+    unittest.main()
