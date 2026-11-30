@@ -133,6 +133,7 @@ class _Vuelta(HTTPServer):
 
 class _Manejador(BaseHTTPRequestHandler):
     server: _Vuelta
+    timeout = 10  # una conexión que no habla no detiene la vuelta
 
     def do_GET(self) -> None:  # noqa: N802
         p = urlsplit(self.path)
