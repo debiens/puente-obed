@@ -116,6 +116,22 @@ class DePuntaAPunta(ConEspejo):
         self.assertIn("--restricted", argv)
         self.assertNotIn("--tools", argv)
 
+    def test_parar_y_cerrarse_solo(self):
+        """`--parar` deja una marca que el chat abierto revisa; en segundo plano, sin pedidos, se cierra solo."""
+        marca = self.conf / "espejo.parar"
+        self.arrancar(marca_parar=marca)
+        marca.write_text("parar")
+        self.hilo.join(20)
+        self.assertFalse(self.hilo.is_alive())
+        self.assertEqual(self.codigo[0], 0)
+        self.assertTrue(any("--parar" in x for x in self.lineas))
+        self.codigo.clear()
+        marca.unlink()
+        self.arrancar(max_inactivo=0.5)
+        self.hilo.join(20)
+        self.assertFalse(self.hilo.is_alive())
+        self.assertTrue(any("Sin pedidos" in x for x in self.lineas))
+
     def test_claude_code_viejo(self):
         """Un Claude Code sin el modo restringido no corre sin él: se dice que se actualice."""
         with mock.patch.dict(os.environ, {"FALSO_SIN_RESTRINGIDO": "1"}):

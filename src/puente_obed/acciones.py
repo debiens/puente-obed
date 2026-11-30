@@ -140,8 +140,18 @@ def cmd_desvincular(*, todo: bool = False) -> int:
 
 # ── El botón (lo que abre el sistema con debiens-puente://) ───────────────────
 
+def _abrir_chat_en_fondo(lanzar=None) -> bool:
+    """El chat de Obed en segundo plano (`obed-puente espejo --fondo`): lo que deja que la ventana de Obed en DeBiens
+    siga sola después de conectar, sin abrir una terminal."""
+    from puente_obed import espejo
+
+    if espejo.chat_abierto():
+        return True
+    return (lanzar or espejo.lanzar_en_fondo)(asistentes.comando_puente())
+
+
 def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
-              abrir_navegador=webbrowser.open, elegir=dialogos.elegir_carpeta) -> int:
+              abrir_navegador=webbrowser.open, elegir=dialogos.elegir_carpeta, lanzar_chat=None) -> int:
     accion = manejador.accion_del_enlace(url)
     if accion is None:
         avisar(TITULO, "Ese enlace no es del Puente de Obed. No hice nada.")
@@ -158,6 +168,23 @@ def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
         avisar(TITULO, "Ya hay una conexión en curso en esta computadora. Termínala en tu navegador.")
         return 3
     try:
+        if accion == "espejo":
+            # Abrir el chat de Obed aquí: la ventana de Obed en DeBiens lo pide cuando la computadora no escucha. Una
+            # página ajena también puede disparar el enlace: por eso se confirma aquí, con el servidor de la
+            # configuración local (nunca del enlace) y la carpeta donde trabajará el asistente.
+            if not cfg.carpeta:
+                avisar(TITULO, "Primero elige la carpeta de trabajo (en DeBiens, «Elegir la carpeta», u «obed-puente carpeta»).")
+                return 1
+            if not confirmar(TITULO, f"¿Abrir el chat de Obed en esta computadora?\n\nLo que pidas en la ventana de Obed "
+                                     f"de DeBiens ({cfg.origen}) lo hará tu asistente aquí, en {cfg.carpeta}; cada "
+                                     "comando te pide permiso allá. Si tú no lo pediste, contesta que no."):
+                return 1
+            if not _abrir_chat_en_fondo(lanzar_chat):
+                avisar(TITULO, "No pude abrir el chat. Ábrelo en una terminal: obed-puente espejo")
+                return 1
+            avisar(TITULO, "Listo: el chat de Obed quedó abierto en esta computadora. Ciérralo con «obed-puente espejo "
+                           "--parar»; se cierra solo tras 12 horas sin pedidos.")
+            return 0
         if accion == "carpeta":
             try:
                 raiz = elegir_carpeta(None, confirmar=confirmar, elegir=elegir, inicial=cfg.carpeta)
@@ -174,8 +201,9 @@ def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
         # conectar
         equipo = cfgmod.nombre_equipo()
         if not confirmar(TITULO, f"¿Conectar esta computadora ({equipo}) con DeBiens ({cfg.origen})?\n\nSe abrirá tu "
-                                 "navegador para que entres con tu cuenta y apruebes. Si tú no pulsaste «Conectar esta "
-                                 "computadora», contesta que no."):
+                                 "navegador para que entres con tu cuenta y apruebes; después queda abierto el chat de "
+                                 "Obed en esta computadora. Si tú no pulsaste «Conectar esta computadora», contesta que "
+                                 "no."):
             return 1
 
         def navegador(u: str) -> None:
@@ -194,6 +222,11 @@ def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
                 cfg.carpeta = str(raiz)
                 cfgmod.guardar_config(cfg)
                 asistentes.poner_reglas(raiz)
+        if codigo == 0 and cfgmod.leer_config().carpeta:
+            # Conectada y con carpeta: el chat de Obed queda abierto en segundo plano, y la ventana de Obed de DeBiens
+            # sigue sola (la confirmación de arriba ya lo dijo).
+            if _abrir_chat_en_fondo(lanzar_chat):
+                mensaje += " El chat de Obed quedó abierto en esta computadora: sigue en la ventana de Obed de DeBiens."
         avisar(TITULO, mensaje)
         return codigo
     finally:
@@ -241,13 +274,22 @@ def cmd_mcp(entrada=None, salida=None) -> int:
 
 # ── El chat de Obed en DeBiens ────────────────────────────────────────────────
 
-def cmd_espejo(*, sin_comandos: bool = False) -> int:
+def cmd_espejo(*, sin_comandos: bool = False, fondo: bool = False, parar: bool = False) -> int:
     """`obed-puente espejo [--sin-comandos]`: el bucle que deja que la ventana de Obed en DeBiens maneje al asistente
     de aquí. Por omisión (★) el asistente puede correr comandos y cada uno pide tu permiso en DeBiens; con
-    `--sin-comandos`, no tiene comandos (ni Codex, que no pregunta)."""
+    `--sin-comandos`, no tiene comandos (ni Codex, que no pregunta). `--fondo`: sin terminal (lo abre el botón de
+    DeBiens), con su bitácora en `espejo.log` y se cierra solo tras 12 horas sin pedidos. `--parar`: cierra el que esté
+    abierto."""
     from puente_obed import espejo
 
+    if parar:
+        print("Listo: el chat de Obed se cierra en unos segundos." if espejo.pedir_que_pare() else
+              "No había un chat de Obed abierto en esta computadora.")
+        return 0
     cfg = cfgmod.leer_config()
+    if fondo:
+        return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), avisar=espejo.avisar_en_bitacora(),
+                                    comandos=not sin_comandos, max_inactivo=espejo.INACTIVO_FONDO)
     return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), comandos=not sin_comandos)
 
 
@@ -316,6 +358,13 @@ def cmd_diagnostico() -> int:
     else:
         print("Carpeta de trabajo: sin elegir")
     print(f"Botón «Conectar esta computadora» (debiens-puente://): {esquema_registrado()}")
+    try:
+        from puente_obed import espejo as _espejo
+
+        print("Chat de Obed en DeBiens: " + ("abierto en esta computadora" if _espejo.chat_abierto() else
+                                             "cerrado (se abre desde la ventana de Obed o con «obed-puente espejo»)"))
+    except Exception:  # el diagnóstico no se cae por esto
+        pass
     hay = asistentes.encontrar()
     print("Asistentes: " + (", ".join(f"{asistentes.nombre_de(c)} ({cfgmod.casa_corta(r)})" for c, r in hay.items())
                              or "ninguno encontrado"))

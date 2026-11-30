@@ -6,7 +6,8 @@ mandarle peticiones (CSRF) o alcanzarlo con un dominio que resuelve a 127.0.0.1 
 sistema sólo arranca el puente cuando la persona pulsa el enlace, y el puente no escucha nada.
 
 LO QUE SE CUIDA (una página ajena también puede disparar el enlace):
-  · LISTA CERRADA de acciones: `conectar` y `carpeta`. Lo demás se ignora.
+  · LISTA CERRADA de acciones: `conectar`, `carpeta` y `espejo` (abrir el chat de Obed en esta computadora, con su
+    confirmación local). Lo demás se ignora.
   · De la dirección se toma SÓLO la acción: la consulta, el fragmento y cualquier otra parte se tiran. El servidor
     sale SIEMPRE de la configuración local (si un enlace pudiera elegirlo, conectaría el asistente a un MCP ajeno).
   · CONFIRMACIÓN LOCAL antes de abrir el navegador, con el nombre del equipo y el servidor.
@@ -28,7 +29,7 @@ from urllib.parse import urlsplit
 
 from puente_obed.config import ESQUEMA
 
-ACCIONES = ("conectar", "carpeta")
+ACCIONES = ("conectar", "carpeta", "espejo")
 
 
 def accion_del_enlace(url: object) -> str | None:

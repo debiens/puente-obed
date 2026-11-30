@@ -568,8 +568,13 @@ class Espejo:
                  intervalo_lote: float = 1.5, espera_permiso: float = 15 * 60 + 30, gracia_detener: float = 5.0,
                  espera_apagado: float = 60.0, espera_rechazo: float = 60.0, tiempo_pedidos: float = 40.0,
                  max_turnos: int = 2, tope_sin_entregar: float = 300.0, cache_llaves: float = 300.0,
-                 comandos: bool = True) -> None:
+                 comandos: bool = True, max_inactivo: float | None = None, marca_parar: Path | None = None) -> None:
         self.cfg = cfg
+        # (en segundo plano) se cierra solo tras `max_inactivo` segundos sin pedidos, o si aparece `marca_parar`
+        # (`obed-puente espejo --parar`): un chat que nadie usa no se queda escuchando para siempre.
+        self.max_inactivo = max_inactivo
+        self.marca_parar = marca_parar
+        self.ultimo_pedido = time.monotonic()
         # ★ «Comandos con tu permiso» (por omisión) o «sin comandos» (`obed-puente espejo --sin-comandos`): sin
         #   comandos, Claude Code corre sin Bash ni WebFetch y Codex no se ofrece (corre los suyos sin preguntar).
         self.comandos = comandos
@@ -766,6 +771,7 @@ class Espejo:
                 problema = (f"Esta computadora ya tiene {MAX_ACEPTADOS} pedidos en curso: espera a que termine "
                             "alguno.")
             self.turnos[tid] = t
+            self.ultimo_pedido = time.monotonic()
             if problema:
                 t.rechazado = True
                 t.terminado = True
@@ -971,6 +977,12 @@ class Espejo:
             try:
                 while not self.parar.is_set():
                     self.parar.wait(0.5)
+                    if self.marca_parar is not None and self.marca_parar.exists():
+                        self.avisar("Me pidieron cerrar el chat («obed-puente espejo --parar»).")
+                        break
+                    if self.max_inactivo and not self.turnos and time.monotonic() - self.ultimo_pedido > self.max_inactivo:
+                        self.avisar("Sin pedidos en mucho tiempo: cierro el chat. Se vuelve a abrir desde DeBiens.")
+                        break
             except KeyboardInterrupt:
                 self.avisar("\nCerrando…")
             self.parar.set()
@@ -1068,6 +1080,81 @@ def _imprimir(texto: str) -> None:
     print(texto, flush=True)
 
 
+# ── En segundo plano (lo abre el botón de DeBiens) ───────────────────────────
+
+INACTIVO_FONDO = 12 * 3600  # sin pedidos en 12 horas, el chat en segundo plano se cierra solo
+
+
+def marca_parar() -> Path:
+    return cfgmod.carpeta_config() / "espejo.parar"
+
+
+def ruta_bitacora() -> Path:
+    return cfgmod.carpeta_config() / "espejo.log"
+
+
+def avisar_en_bitacora(ruta: Path | None = None) -> Callable[[str], object]:
+    """Lo que en la terminal se imprime, en segundo plano va a `espejo.log` (0600, se empieza de nuevo si pasa de 1 MB):
+    las mismas líneas cortas, sin tokens ni llaves (nunca se imprimen)."""
+    ruta = ruta or ruta_bitacora()
+    cfgmod.asegurar_carpeta_config()
+    try:
+        if ruta.exists() and ruta.stat().st_size > 1_000_000:
+            ruta.unlink()
+    except OSError:
+        pass
+
+    def avisar(texto: str) -> None:
+        linea = time.strftime("%Y-%m-%d %H:%M:%S ") + tr.para_terminal(texto, 400) + "\n"
+        try:
+            fd = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, linea.encode("utf-8", "replace"))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    return avisar
+
+
+def chat_abierto() -> bool:
+    """¿Hay un `obed-puente espejo` corriendo en esta computadora? (su candado está tomado)."""
+    try:
+        c = Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock", esperar=False)
+        c.__enter__()
+    except CandadoOcupado:
+        return True
+    c.__exit__(None, None, None)
+    return False
+
+
+def pedir_que_pare() -> bool:
+    """`obed-puente espejo --parar`: deja la marca que el chat abierto revisa cada medio segundo. False si no había."""
+    if not chat_abierto():
+        return False
+    cfgmod.escribir_atomico(marca_parar(), b"parar\n", 0o600)
+    return True
+
+
+def lanzar_en_fondo(comando: list[str]) -> bool:
+    """Abre `obed-puente espejo --fondo` como un proceso aparte, sin ventana y sin terminal (lo usa el botón de DeBiens
+    tras conectar o al pedir «Abrir el chat»). Si ya hay uno abierto, el nuevo se cierra solo (el candado)."""
+    import subprocess
+
+    args = [*comando, "espejo", "--fondo"]
+    opciones: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                      "close_fds": True}
+    if os.name == "nt":  # pragma: no cover - Windows
+        opciones["creationflags"] = 0x00000008 | 0x08000000 | 0x00000200  # DETACHED, NO_WINDOW, NEW_PROCESS_GROUP
+    else:
+        opciones["start_new_session"] = True
+    try:
+        subprocess.Popen(args, **opciones)
+        return True
+    except OSError:
+        return False
+
+
 def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Callable[[str], object] = _imprimir,
                   **opciones) -> int:
     """`obed-puente espejo`: un solo bucle por computadora (candado), y sólo con la computadora conectada."""
@@ -1091,6 +1178,15 @@ def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Calla
         if not cfg.carpeta:
             avisar("Ojo: todavía no eliges la carpeta de trabajo; los pedidos no van a correr hasta que la elijas "
                    "(«obed-puente carpeta»).")
+        try:
+            marca_parar().unlink()
+        except OSError:
+            pass
+        opciones.setdefault("marca_parar", marca_parar())
         return Espejo(cfg, almacen, avisar=avisar, **opciones).correr()
     finally:
+        try:
+            marca_parar().unlink()
+        except OSError:
+            pass
         candado.__exit__(None, None, None)

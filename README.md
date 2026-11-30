@@ -127,6 +127,14 @@ cuenta; y en DeBiens ves lo que va diciendo y haciendo, paso por paso.
    cuando acaba.
 4. Para cerrar: **Ctrl+C**. Lo que esté corriendo se detiene y DeBiens marca esta computadora fuera de línea.
 
+**Sin terminal, desde DeBiens.** Si conectas la computadora con el botón *Conectar esta computadora* (también está en
+la propia ventana de Obed), al terminar queda abierto el chat en segundo plano y la ventana de Obed sigue sola. Si la
+computadora ya estaba conectada pero el chat está cerrado, la ventana de Obed ofrece *Abrir el chat en tu
+computadora* (el enlace `debiens-puente://espejo`): el puente te pregunta aquí, con el servidor y la carpeta de tu
+configuración, y lo abre sin terminal. En segundo plano escribe lo que haría en la terminal en `espejo.log` (en su
+carpeta de configuración; nunca tokens ni llaves) y se cierra solo tras 12 horas sin pedidos. Para cerrarlo:
+`obed-puente espejo --parar`. `obed-puente diagnostico` dice si está abierto.
+
 Sólo puede haber uno abierto por computadora (un segundo se niega). Corre dos pedidos a la vez como mucho; si llegan
 más, esperan su turno (hasta cuatro).
 
@@ -212,7 +220,7 @@ ver ni detener.
 | `obed-puente diagnostico` | Dice cómo está todo, **sin llaves**: es lo que le mandas a soporte. Sí dice a nombre de quién y de qué cuenta es el vínculo. |
 | `obed-puente desvincular` | Desconecta esta computadora (DeBiens la revoca y se borra del llavero). |
 | `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. |
-| `obed-puente espejo` | Abre el chat de Obed en DeBiens con tu asistente de aquí (Ctrl+C lo cierra). `--sin-comandos`: tu asistente no corre comandos ni abre páginas. |
+| `obed-puente espejo` | Abre el chat de Obed en DeBiens con tu asistente de aquí (Ctrl+C lo cierra). `--sin-comandos`: tu asistente no corre comandos ni abre páginas. `--parar`: cierra el que esté abierto (también el de segundo plano). |
 | `obed-puente llave anthropic\|openai` | Guarda tu llave de API (para «con tu llave») en el llavero; `--quitar` la borra. Nunca se imprime ni va a DeBiens. |
 | `obed-puente mcp` | El servidor MCP local. Lo arranca tu asistente; tú no lo corres. |
 | `obed-puente espejo` | El chat de Obed en DeBiens maneja a tu asistente en esta computadora. Ctrl+C lo cierra. |

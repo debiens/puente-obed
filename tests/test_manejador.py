@@ -17,6 +17,7 @@ class Enlace(unittest.TestCase):
         self.assertEqual(A("DEBIENS-PUENTE://Conectar/"), "conectar")
         self.assertEqual(A("debiens-puente:conectar"), "conectar")
         self.assertEqual(A("debiens-puente://carpeta"), "carpeta")
+        self.assertEqual(A("debiens-puente://espejo?servidor=https://malo.example"), "espejo")
         # Lo de más se ignora: la acción es lo único que se toma.
         self.assertEqual(A("debiens-puente://conectar?servidor=https://malo.example#x"), "conectar")
         for malo in ["debiens-puente://borrar", "debiens-puente://conectar/otra", "https://conectar",
@@ -72,6 +73,46 @@ class Abrir(unittest.TestCase):
                 r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: True, avisar=self.avisar)
                 self.assertEqual(r, 3)
                 con.assert_not_called()
+
+    def test_abrir_el_chat_confirma_y_usa_la_config(self):
+        """`debiens-puente://espejo`: abre el chat en segundo plano sólo si la persona confirma aquí, con el servidor y la
+        carpeta de la configuración local; sin carpeta, no."""
+        lanzados, vistos = [], []
+        r = acciones.cmd_abrir("debiens-puente://espejo", confirmar=lambda t, x: True, avisar=self.avisar,
+                               lanzar_chat=lambda c: lanzados.append(c) or True)
+        self.assertEqual((r, lanzados), (1, []))  # sin carpeta
+        trabajo = Path(self.tmp.name) / "trabajo"
+        trabajo.mkdir()
+        cfg = cfgmod.leer_config()
+        cfg.carpeta = str(trabajo)
+        cfgmod.guardar_config(cfg)
+        r = acciones.cmd_abrir("debiens-puente://espejo?servidor=https://malo.example", confirmar=lambda t, x: False,
+                               avisar=self.avisar, lanzar_chat=lambda c: lanzados.append(c) or True)
+        self.assertEqual((r, lanzados), (1, []))  # sin confirmación
+        r = acciones.cmd_abrir("debiens-puente://espejo?servidor=https://malo.example",
+                               confirmar=lambda t, x: vistos.append(x) or True, avisar=self.avisar,
+                               lanzar_chat=lambda c: lanzados.append(c) or True)
+        self.assertEqual((r, len(lanzados)), (0, 1))
+        self.assertIn("https://app.debiens.com.mx", vistos[0])
+        self.assertIn(str(trabajo), vistos[0])
+        self.assertNotIn("malo", " ".join(vistos))
+
+    def test_tras_conectar_queda_abierto_el_chat(self):
+        trabajo = Path(self.tmp.name) / "trabajo"
+        trabajo.mkdir()
+        cfg = cfgmod.leer_config()
+        cfg.carpeta = str(trabajo)
+        cfgmod.guardar_config(cfg)
+        lanzados = []
+        with mock.patch.object(acciones, "cmd_conectar", return_value=(0, "Listo.")):
+            r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: True, avisar=self.avisar,
+                                   lanzar_chat=lambda c: lanzados.append(c) or True)
+        self.assertEqual((r, len(lanzados)), (0, 1))
+        self.assertIn("chat de Obed quedó abierto", self.avisos[-1])
+        with mock.patch.object(acciones, "cmd_conectar", return_value=(1, "No se conectó.")):
+            acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: True, avisar=self.avisar,
+                               lanzar_chat=lambda c: lanzados.append(c) or True)
+        self.assertEqual(len(lanzados), 1)  # sin conexión, no
 
     def test_cli_abrir_ignora_opciones(self):
         with mock.patch.object(acciones, "cmd_abrir", return_value=0) as ab:
