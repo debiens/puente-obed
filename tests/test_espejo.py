@@ -106,6 +106,25 @@ class ConEspejo(unittest.TestCase):
 
 
 class DePuntaAPunta(ConEspejo):
+    def test_sin_comandos(self):
+        """`--sin-comandos`: Claude Code en modo restringido sin `--tools` (sin Bash ni WebFetch) y Codex no se ofrece."""
+        e = self.arrancar(comandos=False)
+        self.assertNotIn("codex", e.cuerpo_pedidos()["asistentes"])
+        turno, _ = self.db.dar_turno("hola")
+        self.db.fin_de(turno)
+        argv = self.registros("arranque")[0]["argv"]
+        self.assertIn("--restricted", argv)
+        self.assertNotIn("--tools", argv)
+
+    def test_claude_code_viejo(self):
+        """Un Claude Code sin el modo restringido no corre sin él: se dice que se actualice."""
+        with mock.patch.dict(os.environ, {"FALSO_SIN_RESTRINGIDO": "1"}):
+            self.arrancar()
+            turno, _ = self.db.dar_turno("hola")
+            fin = self.db.fin_de(turno)
+        self.assertEqual(fin["estado"], "error")
+        self.assertIn("claude update", fin["mensaje"])
+
     def test_un_turno_de_claude(self):
         self.arrancar()
         turno, sesion = self.db.dar_turno("hola")
@@ -137,9 +156,16 @@ class DePuntaAPunta(ConEspejo):
         self.assertEqual(arranque["cwd"], str(self.trabajo))
         argv = arranque["argv"]
         mcp = str(self.conf / "espejo-mcp.json")
+        reglas = str(self.conf / "espejo-reglas.md")
         self.assertEqual(argv, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                                "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits",
-                                "--allowedTools", "mcp__debiens", "--mcp-config", mcp, "--strict-mcp-config"])
+                                "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits", "--restricted",
+                                "--allowedTools", "mcp__debiens", "--mcp-config", mcp, "--strict-mcp-config",
+                                "--tools", "default", "--append-system-prompt-file", reglas])
+        # Las reglas de Obed viven en la configuración del puente (0600), no en la carpeta que el asistente escribe.
+        texto_reglas = Path(reglas).read_text(encoding="utf-8")
+        self.assertIn("ventana de Obed en DeBiens", texto_reglas)
+        self.assertIn(str(self.trabajo), texto_reglas)
+        self.assertEqual(stat.S_IMODE(os.stat(reglas).st_mode), 0o600)
         self.assertFalse(any("hola" in a for a in argv))
         primera = json.loads(self.registros("entrada")[0]["linea"])
         self.assertEqual(primera, {"type": "user", "message": {"role": "user", "content": "hola"}})
@@ -196,7 +222,9 @@ class Permisos(ConEspejo):
         self.assertEqual(p["descripcion"], "Correr: ls -la")
         self.assertEqual(p["detalle"], 'ls -la\n\ndescription: "Listar"')
         self.assertEqual(p["motivo"], "Comando fuera de la lista")
-        canon = json.dumps({"herramienta": "Bash", "entrada": entrada}, ensure_ascii=False, sort_keys=True,
+        # La huella de un comando no lleva `description` (la escribe el modelo y cambia): sí todo lo que corre.
+        sin_desc = {k: v for k, v in entrada.items() if k != "description"}
+        canon = json.dumps({"herramienta": "Bash", "entrada": sin_desc}, ensure_ascii=False, sort_keys=True,
                            separators=(",", ":"))
         self.assertEqual(p["huella"], hashlib.sha256(canon.encode()).hexdigest())
         # El puente lo pone en `esperando` hasta que llega su decisión.

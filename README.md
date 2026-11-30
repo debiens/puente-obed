@@ -168,6 +168,21 @@ caracteres), el puente lo niega sin preguntar. Sin preguntar, tu asistente sólo
 carpeta de trabajo** y **usar las herramientas de DeBiens** (y lo de dinero o estado igual espera tu clic en
 *Para confirmar*).
 
+**El modo restringido de Claude Code.** El puente lanza tu Claude Code, sin modificarlo, en su modo restringido
+(`--restricted`): sus herramientas de archivos quedan **dentro de la carpeta de trabajo**, no carga la configuración de
+tu usuario ni la que haya en la carpeta (así, un archivo de configuración o unos ganchos que un pedido anterior
+hubiera dejado en la carpeta no corren solos en el siguiente), y escribir configuración, git o herramientas también te
+pide permiso en DeBiens. Las reglas de Obed para el chat van aparte, en la carpeta de configuración del puente
+(`espejo-reglas.md`), no en la carpeta de trabajo, donde tu asistente escribe. Hace falta un Claude Code reciente: si
+el tuyo no tiene el modo restringido, el pedido termina diciéndote que lo actualices (`claude update`).
+
+**Comandos: con tu permiso (recomendado) o ninguno.** Por omisión tu asistente puede correr comandos y abrir páginas,
+y **cada uno te pide permiso en DeBiens** (hacen falta para muchos documentos: un Excel, un PDF). Si prefieres que no
+pueda, abre el chat con `obed-puente espejo --sin-comandos`: Claude Code corre sin comandos ni páginas, y Codex no se
+ofrece (corre los suyos sin preguntar). **Ojo:** quien pueda usar tu sesión de DeBiens puede pedirle cosas a tu
+asistente y contestar sus permisos; cierra tu sesión de DeBiens en computadoras ajenas y, si te preocupa, usa
+`--sin-comandos`.
+
 **Detener.** El botón *Detener* de DeBiens es como pulsar Esc en la terminal: tu asistente corta lo que hace. Si a
 los 5 segundos no paró, el puente lo cierra junto con todo lo que había lanzado. Lo hecho hasta ahí queda.
 
@@ -197,6 +212,8 @@ ver ni detener.
 | `obed-puente diagnostico` | Dice cómo está todo, **sin llaves**: es lo que le mandas a soporte. Sí dice a nombre de quién y de qué cuenta es el vínculo. |
 | `obed-puente desvincular` | Desconecta esta computadora (DeBiens la revoca y se borra del llavero). |
 | `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. |
+| `obed-puente espejo` | Abre el chat de Obed en DeBiens con tu asistente de aquí (Ctrl+C lo cierra). `--sin-comandos`: tu asistente no corre comandos ni abre páginas. |
+| `obed-puente llave anthropic\|openai` | Guarda tu llave de API (para «con tu llave») en el llavero; `--quitar` la borra. Nunca se imprime ni va a DeBiens. |
 | `obed-puente mcp` | El servidor MCP local. Lo arranca tu asistente; tú no lo corres. |
 | `obed-puente espejo` | El chat de Obed en DeBiens maneja a tu asistente en esta computadora. Ctrl+C lo cierra. |
 | `obed-puente llave anthropic` (u `openai`) | Guarda tu llave de API para la manera «con tu llave». `--quitar` la borra. |

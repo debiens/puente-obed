@@ -23,6 +23,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from puente_obed import asistentes
 from puente_obed import config as cfgmod
 from puente_obed.asistentes import _seguro_en_windows, args_mcp
 
@@ -58,10 +59,37 @@ def escribir_mcp_config(comando: list[str]) -> Path:
     return destino
 
 
-def args_claude(exe: str, mcp_config: str | os.PathLike, seguir: str | None = None) -> list[str]:
+def ruta_reglas() -> Path:
+    return cfgmod.carpeta_config() / "espejo-reglas.md"
+
+
+def escribir_reglas(carpeta: str) -> Path:
+    """Las reglas de Obed para el asistente del chat, en la carpeta de configuración del puente (0600) y no en la
+    carpeta de trabajo: el asistente escribe en la carpeta de trabajo sin preguntar, y una regla que él mismo pudiera
+    reescribir no sería una regla. Van con `--append-system-prompt-file`."""
+    carpeta_cfg = cfgmod.asegurar_carpeta_config()
+    texto = asistentes.reglas(carpeta).replace(asistentes.INICIO, "").replace(asistentes.FIN, "").strip() + "\n" + (
+        "- Te escriben desde la ventana de Obed en DeBiens. Los permisos que pidas los contesta la persona ahí; si te "
+        "niega uno, no insistas por otro camino.\n")
+    destino = carpeta_cfg / "espejo-reglas.md"
+    cfgmod.escribir_atomico(destino, texto.encode("utf-8"), 0o600)
+    return destino
+
+
+def args_claude(exe: str, mcp_config: str | os.PathLike, seguir: str | None = None, *,
+                reglas: str | os.PathLike | None = None, comandos: bool = True) -> list[str]:
+    """★ `--restricted`: Claude Code sin modificar, en su modo restringido: no lee los archivos de configuración del
+    usuario, del proyecto ni de la carpeta (un `.claude/settings.local.json` con ganchos que un pedido anterior dejara
+    en la carpeta no se carga), confina sus herramientas de archivos a la carpeta de trabajo, y escribir configuración,
+    git o herramientas pide permiso (que se contesta en DeBiens). Sin `--tools`, no tiene comandos ni WebFetch
+    («sin comandos»); con `--tools default`, los tiene, y cada uno pide permiso (★ «comandos con tu permiso»)."""
     args = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits",
+            "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits", "--restricted",
             "--allowedTools", "mcp__debiens", "--mcp-config", str(mcp_config), "--strict-mcp-config"]
+    if comandos:
+        args += ["--tools", "default"]
+    if reglas:
+        args += ["--append-system-prompt-file", str(reglas)]
     if seguir:
         args += ["--resume", seguir]
     return args

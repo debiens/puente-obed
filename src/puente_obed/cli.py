@@ -50,7 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     ca.add_argument("ruta", nargs="?", help="Sin ruta: el selector del sistema.")
     m = sub.add_parser("mcp", help="El servidor MCP local (lo arranca tu asistente).")
     m.add_argument("--config", help="La carpeta de configuración (la pone el instalador).")
-    sub.add_parser("espejo", help="El chat de Obed en DeBiens maneja a tu asistente en esta computadora (Ctrl+C sale).")
+    es = sub.add_parser("espejo", help="El chat de Obed en DeBiens maneja a tu asistente en esta computadora (Ctrl+C sale).")
+    es.add_argument("--sin-comandos", action="store_true",
+                    help="Tu asistente no corre comandos ni abre páginas (y Codex no se ofrece). Sin esto, cada comando "
+                         "pide tu permiso en DeBiens.")
     ll = sub.add_parser("llave", help="Guarda (o quita) tu llave de API para el chat de Obed «con tu llave».")
     ll.add_argument("proveedor", choices=["anthropic", "openai"], help="De quién es la llave.")
     ll.add_argument("--quitar", action="store_true", help="La quita de esta computadora.")
@@ -85,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
                 _usar_config(args.config)
             return acciones.cmd_mcp()
         if args.comando == "espejo":
-            return acciones.cmd_espejo()
+            return acciones.cmd_espejo(sin_comandos=args.sin_comandos)
         if args.comando == "llave":
             return acciones.cmd_llave(args.proveedor, quitar=args.quitar)
         if args.comando == "actualizar":

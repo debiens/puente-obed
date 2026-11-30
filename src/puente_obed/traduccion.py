@@ -111,7 +111,11 @@ def detalle_pedido(nombre: str, entrada: object) -> str:
 
 def huella(nombre: str, entrada: object) -> str:
     """sha256 del pedido entero SIN ocultar nada: JSON canónico (claves ordenadas, sin espacios) de la herramienta y su
-    entrada. DeBiens nunca ve el pedido sin ocultar: sólo compara huellas («Siempre» para el MISMO comando)."""
+    entrada. DeBiens nunca ve el pedido sin ocultar: sólo compara huellas («Siempre» para el MISMO comando). En un
+    comando no entra `description` (la etiqueta que escribe el modelo y cambia en cada pedido: no es lo que corre);
+    todo lo demás, sí (el comando, el tiempo, `dangerouslyDisableSandbox`…)."""
+    if nombre in COMANDOS and isinstance(entrada, dict):
+        entrada = {k: v for k, v in entrada.items() if k != "description"}
     canon = json.dumps({"herramienta": nombre, "entrada": entrada}, ensure_ascii=False, sort_keys=True,
                        separators=(",", ":"))
     return hashlib.sha256(canon.encode("utf-8", "surrogatepass")).hexdigest()

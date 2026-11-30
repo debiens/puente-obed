@@ -241,12 +241,14 @@ def cmd_mcp(entrada=None, salida=None) -> int:
 
 # ── El chat de Obed en DeBiens ────────────────────────────────────────────────
 
-def cmd_espejo() -> int:
-    """`obed-puente espejo`: el bucle que deja que la ventana de Obed en DeBiens maneje al asistente de aquí."""
+def cmd_espejo(*, sin_comandos: bool = False) -> int:
+    """`obed-puente espejo [--sin-comandos]`: el bucle que deja que la ventana de Obed en DeBiens maneje al asistente
+    de aquí. Por omisión (★) el asistente puede correr comandos y cada uno pide tu permiso en DeBiens; con
+    `--sin-comandos`, no tiene comandos (ni Codex, que no pregunta)."""
     from puente_obed import espejo
 
     cfg = cfgmod.leer_config()
-    return espejo.correr_espejo(cfg, llavero.almacen_de(cfg))
+    return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), comandos=not sin_comandos)
 
 
 def cmd_llave(proveedor: str, *, quitar: bool = False, pedir=getpass.getpass, avisar=print) -> int:

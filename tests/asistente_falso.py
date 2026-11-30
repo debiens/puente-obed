@@ -66,6 +66,10 @@ def claude(args):
             fin_de_entrada.append(True)
         return linea
 
+    if os.environ.get("FALSO_SIN_RESTRINGIDO") and "--restricted" in args:
+        # Como un Claude Code anterior al modo restringido.
+        sys.stderr.write("error: unknown option '--restricted'\n")
+        return 1
     primera = json.loads(siguiente())
     texto = primera["message"]["content"]
     sigue = "--resume" in args

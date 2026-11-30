@@ -20,6 +20,7 @@ permiso espera en el suyo.
 from __future__ import annotations
 
 import json
+import re
 import os
 import signal
 import threading
@@ -347,7 +348,7 @@ class Turno:
 
     def _args(self, prep: dict, seguir: str | None) -> list[str]:
         if self.asistente == "claude":
-            return lz.args_claude(prep["exe"], prep["mcp"], seguir)
+            return lz.args_claude(prep["exe"], prep["mcp"], seguir, reglas=prep.get("reglas"), comandos=self.e.comandos)
         return lz.args_codex(prep["exe"], prep["carpeta"], seguir)
 
     def _preparar(self) -> dict | None:
@@ -404,6 +405,7 @@ class Turno:
         if self.asistente == "claude":
             try:
                 prep["mcp"] = str(lz.escribir_mcp_config(self.e.comando_puente()))
+                prep["reglas"] = str(lz.escribir_reglas(str(carpeta)))
             except OSError as e:
                 self._fallar(f"No pude preparar las herramientas de DeBiens para {nombre} ({type(e).__name__}).")
                 return None
@@ -475,6 +477,11 @@ class Turno:
         self.e.resolver_permisos(self, "negar", "detenido")
         # Se oculta TODO lo que quedó de stderr y después se toma su final (un recorte no deja medio secreto).
         stderr = self.e.oc(tr.limpiar(proc.final_stderr()))
+        if self.asistente == "claude" and re.search(r"unknown option|unrecognized option", stderr, re.I) \
+                and re.search(r"--(restricted|tools|append-system-prompt-file)", stderr):
+            # Un Claude Code anterior al modo restringido: no se lanza sin él (es el candado de la carpeta).
+            stderr = ("Tu Claude Code es anterior al que pide el Puente de Obed (le falta el modo restringido). "
+                      "Actualízalo («claude update») y vuelve a intentarlo.")
         proc.cerrar()
         if self.cerrado:
             return None
@@ -560,8 +567,12 @@ class Espejo:
                  comando: list[str] | None = None, buscar: Callable[[str], str | None] = asistentes.buscar_ejecutable,
                  intervalo_lote: float = 1.5, espera_permiso: float = 15 * 60 + 30, gracia_detener: float = 5.0,
                  espera_apagado: float = 60.0, espera_rechazo: float = 60.0, tiempo_pedidos: float = 40.0,
-                 max_turnos: int = 2, tope_sin_entregar: float = 300.0, cache_llaves: float = 300.0) -> None:
+                 max_turnos: int = 2, tope_sin_entregar: float = 300.0, cache_llaves: float = 300.0,
+                 comandos: bool = True) -> None:
         self.cfg = cfg
+        # ★ «Comandos con tu permiso» (por omisión) o «sin comandos» (`obed-puente espejo --sin-comandos`): sin
+        #   comandos, Claude Code corre sin Bash ni WebFetch y Codex no se ofrece (corre los suyos sin preguntar).
+        self.comandos = comandos
         self.almacen = almacen
         self.sesion = oauth.Sesion(cfg, almacen)
         self.oc = Ocultador()
@@ -640,7 +651,7 @@ class Espejo:
             vivos = [t for t in self.turnos.values() if not t.cerrado and not t.rechazado]
             corriendo = [t.id for t in vivos][:MAX_ACEPTADOS]
             esperando = list(self.permisos)[:MAX_ESPERANDO]
-        return {"version": VERSION, "asistentes": [a for a in ASISTENTES if self.buscar(a)],
+        return {"version": VERSION, "asistentes": [a for a in ASISTENTES if self.buscar(a) and (self.comandos or a != "codex")],
                 "carpeta": self._hay_carpeta(), "llaves_api": self._llaves_api(), "corriendo": corriendo,
                 "esperando": esperando, "saliendo": saliendo}
 
