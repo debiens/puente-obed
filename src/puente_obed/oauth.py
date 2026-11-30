@@ -306,30 +306,18 @@ class Sesion:
                 return c["access_token"]
             meta = self.meta()
             try:
-                r = red.post_form(meta.token, {
+                r = red.post_form_renovacion(meta.token, {
                     "grant_type": "refresh_token", "refresh_token": c["refresh_token"],
                     "client_id": c["client_id"], "resource": meta.recurso,
                 })
             except red.ErrorRed as e:
-                if e.sin_enviar:  # seguro que no llegó: el token de renovación sigue siendo el bueno
+                if e.sin_enviar:  # no salió entera: el token de renovación sigue siendo el bueno
                     raise ErrorVinculo("No hay conexión con DeBiens ahora mismo. Intenta en un momento.") from None
-                # ★ Pudo llegar y perderse la respuesta: DeBiens ya pudo rotar. Reintentar con el viejo sería «usarlo
-                #   dos veces», y eso revoca la conexión entera. Se da por perdida y se pide reconectar.
+                # ★ Salió y se perdió la respuesta: DeBiens ya pudo rotar. Reintentar con el viejo sería «usarlo dos
+                #   veces», y eso revoca la conexión entera. Se da por perdida y se pide reconectar.
                 self._marcar_perdido(c)
                 raise VinculoPerdido(CORTADA) from None
-            if r.estado != 200:
-                d = r.json()
-                if isinstance(d, dict) and d.get("error") == "invalid_grant":
-                    self._marcar_perdido(c)
-                    raise VinculoPerdido(PERDIDO)
-                # 4xx/5xx que no son «ya no vale»: DeBiens no rotó (su renovación es una sola transacción).
-                raise ErrorVinculo(f"DeBiens no pudo renovar el vínculo ahora (contestó {r.estado}). Intenta en un "
-                                   "momento.")
-            try:
-                t = _tokens(r)
-            except ErrorVinculo:
-                self._marcar_perdido(c)  # contestó 200 sin una credencial que sirva: ya rotó
-                raise VinculoPerdido(CORTADA) from None
+            t = self._decidir(r, c)
             nueva = {**c, **t}
             nueva.pop("perdido", None)
             try:
@@ -338,6 +326,32 @@ class Sesion:
                 raise VinculoPerdido("DeBiens renovó el vínculo pero no pude guardarlo en esta computadora. Vuelve a "
                                      "conectarla (botón «Conectar esta computadora» u «obed-puente conectar».") from None
             return nueva["access_token"]
+
+    def _decidir(self, r, c: dict) -> dict:
+        """Qué hacer con la respuesta de la renovación. Sólo cuenta como «no rotó» lo que DeBiens dice con su JSON de
+        OAuth (un 4xx con su error; un 503 «temporarily_unavailable»), o lo que no pudo pasar de un intermediario (un
+        4xx o una redirección sin ese JSON). Cualquier otro 5xx (un 502 o 504 de un proxy, que pudo llegar a DeBiens)
+        y un 200 sin credencial cuentan como «pudo rotar»: perdido."""
+        d = r.json()
+        error = d.get("error") if isinstance(d, dict) and isinstance(d.get("error"), str) else None
+        if r.estado == 200:
+            try:
+                return _tokens(r)
+            except ErrorVinculo:
+                self._marcar_perdido(c)
+                raise VinculoPerdido(CORTADA) from None
+        if 400 <= r.estado < 500:
+            if error == "invalid_grant":
+                self._marcar_perdido(c)
+                raise VinculoPerdido(PERDIDO)
+            raise ErrorVinculo(f"DeBiens no pudo renovar el vínculo ahora (contestó {r.estado}). Intenta en un momento.")
+        if r.estado == 503 and error == "temporarily_unavailable":
+            raise ErrorVinculo("DeBiens está ocupado y no renovó el vínculo ahora. Intenta en un momento.")
+        if 300 <= r.estado < 400:
+            raise ErrorVinculo(f"Algo entre tu computadora y DeBiens desvió la renovación (contestó {r.estado}). "
+                               "Intenta en un momento.")
+        self._marcar_perdido(c)
+        raise VinculoPerdido(CORTADA)
 
     def _marcar_perdido(self, c: dict) -> None:
         try:

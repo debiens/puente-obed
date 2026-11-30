@@ -14,9 +14,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 
+class _Servidor(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:  # un cliente que corta a propósito no ensucia la salida
+        return
+
+
 class DeBiensFalso:
     def __init__(self) -> None:
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Manejador)
+        self.srv = _Servidor(("127.0.0.1", 0), _Manejador)
         self.srv.app = self
         self.origen = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.cerrojo = threading.Lock()
@@ -38,6 +43,8 @@ class DeBiensFalso:
         self.extra_puente: list[str] = []
         self.sin_puente = False
         self.cortar_renovacion = False  # rota en el servidor y corta la conexión antes de contestar
+        # (estado, tipo, cuerpo, ¿rota antes?): contestar la renovación así en vez de con la credencial
+        self.renovar_como: tuple[int, str, bytes, bool] | None = None
         self.hilo = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self.hilo.start()
 
@@ -175,6 +182,18 @@ class _Manejador(BaseHTTPRequestHandler):
                     r = app.renovaciones.get(f.get("refresh_token", ""))
                     if not r or r["cliente"] != f.get("client_id") or app.revocada:
                         return self._json(400, {"error": "invalid_grant"})
+                    if app.renovar_como is not None:
+                        estado, tipo, cuerpo, rota = app.renovar_como
+                        if rota and not r["usado"]:
+                            r["usado"] = True
+                            app.renovaciones_hechas += 1
+                            app.emitir(r["cliente"])
+                        self.send_response(estado)
+                        self.send_header("Content-Type", tipo)
+                        self.send_header("Content-Length", str(len(cuerpo)))
+                        self.end_headers()
+                        self.wfile.write(cuerpo)
+                        return
                     if r["usado"]:
                         app.revocada = True  # reuso: se revoca la conexión entera
                         return self._json(400, {"error": "invalid_grant"})

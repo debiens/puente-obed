@@ -108,6 +108,68 @@ def post_form(url: str, campos: dict, *, tiempo: float = 30.0) -> Respuesta:
     return peticion("POST", url, cabeceras=h, datos=urlencode(campos).encode("ascii"), tiempo=tiempo)
 
 
+def post_form_renovacion(url: str, campos: dict, *, tiempo: float = 30.0, tope: int = 200_000) -> Respuesta:
+    """La renovación del vínculo, con la conexión abierta APARTE para saber si el token llegó a salir:
+
+      · cualquier error al conectar (nombre, conexión negada, tiempo agotado, saludo TLS, proxy) o al mandar la
+        petición → `ErrorRed(sin_enviar=True)`: DeBiens no la procesó entera, el token de renovación sigue valiendo;
+      · un error DESPUÉS de mandar el cuerpo (esperando o leyendo la respuesta) → `sin_enviar=False`: DeBiens pudo
+        haberlo rotado ya.
+    Sin redirecciones. Respeta el proxy del sistema (HTTPS_PROXY), con túnel."""
+    import base64
+    import http.client
+    from urllib.parse import unquote, urlsplit
+
+    p = urlsplit(url)
+    if p.scheme not in ("https", "http") or not p.hostname:
+        raise ErrorRed("Sólo se habla por https.", sin_enviar=True)
+    https = p.scheme == "https"
+    host, puerto = p.hostname, p.port or (443 if https else 80)
+    ruta = (p.path or "/") + (f"?{p.query}" if p.query else "")
+    cuerpo = urlencode(campos).encode("ascii")
+    cab = {"User-Agent": AGENTE, "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
+           "Content-Length": str(len(cuerpo))}
+    contexto = ssl.create_default_context() if https else None
+    proxy = urllib.request.getproxies().get(p.scheme)
+    if proxy and urllib.request.proxy_bypass(host):
+        proxy = None
+    conn = None
+    try:
+        if proxy:
+            # Por el proxy, con túnel (CONNECT); el TLS va de punta a punta con DeBiens.
+            pp = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+            if https:
+                conn = http.client.HTTPSConnection(pp.hostname, pp.port or 8080, timeout=tiempo, context=contexto)
+            else:
+                conn = http.client.HTTPConnection(pp.hostname, pp.port or 8080, timeout=tiempo)
+            extra = {}
+            if pp.username:
+                cred = f"{unquote(pp.username)}:{unquote(pp.password or '')}".encode()
+                extra["Proxy-Authorization"] = "Basic " + base64.b64encode(cred).decode()
+            conn.set_tunnel(host, puerto, headers=extra)
+        elif https:
+            conn = http.client.HTTPSConnection(host, puerto, timeout=tiempo, context=contexto)
+        else:
+            conn = http.client.HTTPConnection(host, puerto, timeout=tiempo)
+        conn.connect()
+        conn.request("POST", ruta, body=cuerpo, headers=cab)
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        if conn is not None:
+            conn.close()
+        raise ErrorRed(f"No se pudo hablar con {host} ({type(e).__name__}).", sin_enviar=True) from None
+    try:
+        r = conn.getresponse()
+        datos = r.read(tope + 1)
+        estado, cabeceras = r.status, {k.lower(): v for k, v in r.getheaders()}
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise ErrorRed(f"Se cortó la respuesta de {host} ({type(e).__name__}).", sin_enviar=False) from None
+    finally:
+        conn.close()
+    if len(datos) > tope:
+        raise ErrorRed(f"La respuesta de {host} es demasiado grande.", sin_enviar=False)
+    return Respuesta(estado=estado, cabeceras=cabeceras, cuerpo=datos)
+
+
 def _no_llego(motivo: object) -> bool:
     """¿Seguro que la petición no salió? Nombre sin resolver, conexión negada o inalcanzable, certificado malo."""
     import socket
