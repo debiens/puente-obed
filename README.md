@@ -24,7 +24,14 @@ asistente, y no paga ni revende lo que consumes.
 - **No escribe dinero ni estado por su cuenta.** Lo que tu asistente quiera registrar (un pago, un gasto, un cambio
   de estado) queda en DeBiens como **tarjeta** en *Para confirmar*, y sólo se escribe cuando tú pulsas *Confirmar*.
 - **No borra archivos.** No hay herramienta para borrar, y guardar nunca pisa un archivo que ya existe (lo guarda
-  como «nombre (2)») salvo que pidas sustituirlo.
+  como «nombre (2)») salvo que pidas sustituirlo. Si lo sustituye, **la versión de antes se queda** en la carpeta
+  oculta `.puente-obed-anteriores`, dentro de tu carpeta de trabajo (con el nombre de su ruta y la fecha, por ejemplo
+  `reportes__octubre.pdf.20261130-101500-…`). Ahí se guardan las últimas 200 versiones o 500 MB; al pasar de eso se
+  borran las más viejas de esa carpeta, nunca un archivo tuyo.
+- **No toca la configuración de ningún asistente.** Ni las instrucciones (`CLAUDE.md`, `AGENTS.md`,
+  `AGENTS.override.md`, `GEMINI.md`) ni sus archivos de configuración (`opencode.json`, `crush.json`, `.mcp.json`,
+  `mcp.json`, `settings.json`, `config.toml`…), en ningún nivel de la carpeta: un archivo así, escrito por un
+  asistente, podría hacer que otro arrancara un programa solo o se saltara las reglas.
 - **No sale de la carpeta.** Ni con «..», ni con enlaces, ni con rutas de otro disco o de red.
 - **No abre ningún puerto** que se quede escuchando en tu computadora.
 - **No manda nada a DeBiens que no sea lo que tu asistente le pide** a DeBiens.
@@ -40,7 +47,8 @@ asistente, y no paga ni revende lo que consumes.
 
 ## Cómo se instala
 
-Baja la carpeta `instaladores` de este repositorio (o el repositorio entero, en *Code › Download ZIP*).
+Baja la carpeta `instaladores` de la **versión publicada** de este repositorio (la página de la versión, o el
+repositorio entero en *Code › Download ZIP*).
 
 **Windows.** Doble clic en `instalar-windows.cmd`. **Nunca** con clic derecho › *Ejecutar como administrador*.
 
@@ -61,7 +69,11 @@ El instalador:
 7. Te ofrece conectar la computadora ahora.
 8. Termina diciéndote, en amarillo, lo que quedó pendiente.
 
-**Para actualizar**, vuelve a correr el mismo instalador (o `obed-puente actualizar`).
+**Qué versión se instala.** Cada instalador lleva fija la **versión publicada** que instala (una etiqueta del
+repositorio, por ejemplo `v0.1.0`), nunca «lo último» de una rama: así sabes exactamente qué tienes.
+
+**Para actualizar**, baja y corre el instalador de la versión nueva (o `obed-puente actualizar --version 0.2.0`).
+Volver a correr el mismo instalador repara la instalación.
 **Para ver qué haría sin cambiar nada**: `instalar-windows.cmd -Ensayo`, `bash instalar-macos.command --ensayo` o
 `bash instalar-linux.sh --ensayo`.
 
@@ -96,19 +108,22 @@ Lo que tu asistente quiera escribir de dinero o estado lo confirmas tú en DeBie
 | `obed-puente instalar` | Instala o vuelve a configurar (carpeta, botón, asistentes, reglas). `--ensayo` no cambia nada. |
 | `obed-puente conectar` | Conecta esta computadora con tu cuenta (abre el navegador). `--solo-leer` pide sólo lectura. |
 | `obed-puente carpeta` | Cambia la carpeta de trabajo (con el selector de tu sistema). |
-| `obed-puente diagnostico` | Dice cómo está todo, **sin llaves ni datos**: es lo que le mandas a soporte. |
+| `obed-puente diagnostico` | Dice cómo está todo, **sin llaves**: es lo que le mandas a soporte. Sí dice a nombre de quién y de qué cuenta es el vínculo. |
 | `obed-puente desvincular` | Desconecta esta computadora (DeBiens la revoca y se borra del llavero). |
-| `obed-puente actualizar` | Baja la versión nueva y vuelve a registrar todo. |
+| `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. |
 | `obed-puente mcp` | El servidor MCP local. Lo arranca tu asistente; tú no lo corres. |
 
 ## Con qué asistentes funciona
 
 | Asistente | Cómo lo deja el instalador |
 |---|---|
-| Claude Code | `claude mcp add -s user debiens -- obed-puente mcp` (para todas tus carpetas). |
-| Codex | `codex mcp add debiens -- obed-puente mcp`. |
+| Claude Code | `claude mcp add -s user debiens -- obed-puente mcp --config <su configuración>` (para todas tus carpetas). |
+| Codex | `codex mcp add debiens -- obed-puente mcp --config <su configuración>`. |
 | Gemini CLI | En `~/.gemini/settings.json`, el servidor `debiens` (sin tocar lo demás del archivo). |
-| Kimi Code, OpenCode y cualquier cliente MCP | El instalador te da el bloque para pegar: un servidor MCP **stdio** con el comando `obed-puente` y el argumento `mcp`. |
+| Kimi Code, OpenCode y cualquier cliente MCP | El instalador te da el bloque para pegar: un servidor MCP **stdio** con el comando `obed-puente` y los argumentos `mcp --config <su configuración>`. |
+
+El `--config` va en el comando para que todos los asistentes usen la misma configuración y se turnen igual al renovar
+el vínculo, aunque alguno (Codex) arranque el puente con menos variables de entorno.
 
 Los límites de lo que tu asistente puede hacer **fuera** de DeBiens (leer otros archivos, correr comandos, buscar en
 internet) son los de tu asistente y los pones tú en su configuración. Lo recomendable: abrirlo en la carpeta de
@@ -134,7 +149,13 @@ Corre `obed-puente diagnostico` y lee lo que dice:
 - **El botón no hace nada**: vuelve a correr el instalador, o conecta con `obed-puente conectar`.
 - **Tu asistente no ve las herramientas de DeBiens**: reinícialo después de conectar.
 
-Si sigue fallando, manda a soporte lo que dice `obed-puente diagnostico` (no lleva llaves ni datos de tu cuenta).
+Si sigue fallando, manda a soporte lo que dice `obed-puente diagnostico`. No lleva ninguna llave; sí lleva tu nombre,
+el de tu cuenta y la ruta de tu carpeta (con `~` en vez de tu carpeta personal).
+
+- **«la carpeta de trabajo cambió»**: alguien (o algo) cambió tu carpeta por un enlace a otro sitio, o la movió. Por
+  seguridad, el puente no trabaja ahí: elígela otra vez con `obed-puente carpeta`.
+- **«se cortó la renovación»**: se fue el internet justo mientras el puente renovaba el vínculo. Para no arriesgar tu
+  conexión, la da por perdida: vuelve a conectarla.
 
 ---
 
@@ -150,13 +171,27 @@ Si sigue fallando, manda a soporte lo que dice `obed-puente diagnostico` (no lle
   `Authorization` hacia DeBiens. Las descargas nunca lo llevan.
 - **La carpeta es un candado del puente, no una sugerencia.** Las rutas van relativas a la carpeta; se rechazan «..»,
   rutas absolutas, de otro disco o de red, archivos y carpetas ocultos (.git, .env…), nombres reservados de Windows,
-  flujos alternos (`:`), nombres cortos (`~1`), caracteres invisibles y los archivos de reglas de los asistentes. En
-  macOS y Linux se camina la ruta sin seguir enlaces simbólicos (`O_NOFOLLOW` con descriptores), así que un enlace que
-  aparezca dentro de la carpeta no saca a nadie; en Windows se rechazan los enlaces y puntos de reanálisis y se
-  comprueba que la ruta real quede dentro. No se lee un archivo con otro nombre en el disco (vínculo duro). Sólo una
-  lista cerrada de tipos de documento: nada ejecutable, ni html, ni svg.
-- **Descargas sólo de DeBiens.** `descargar_documento` baja únicamente de los orígenes que publica el propio DeBiens
-  configurado, y no sigue una redirección que lleve a otro sitio. Tope de 50 MB.
+  flujos alternos (`:`), nombres cortos (`~1`), caracteres invisibles, y la configuración e instrucciones de los
+  asistentes (una sola lista, en `carpeta.py`: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`,
+  `GEMINI.md`, `opencode.json`, `opencode.jsonc`, `crush.json`, `.mcp.json`, `mcp.json`, `settings.json`,
+  `settings.local.json`, `config.toml`, `claude_desktop_config.json`, `.cursorrules`, `.windsurfrules` y cualquier
+  `.json`, `.jsonc` o `.toml` con «mcp» en el nombre), en cualquier nivel y sin distinguir mayúsculas. En macOS y
+  Linux se camina la ruta **desde la raíz del disco** sin seguir enlaces simbólicos (`O_NOFOLLOW` con descriptores):
+  un enlace que aparezca dentro de la carpeta, o que alguien ponga en lugar de la carpeta misma, no saca a nadie. En
+  Windows se abre cada carpeta del camino sin seguir uniones ni enlaces, se la deja abierta sin permiso de renombrarla
+  mientras dura la operación, y sobre lo ya abierto se comprueba que quede dentro de la carpeta, antes de leer o
+  escribir un solo byte. Al arrancar, si la carpeta guardada ya no es la misma (se cambió por un enlace), las
+  herramientas de carpeta no trabajan. No se lee un archivo con otro nombre en el disco (vínculo duro). Sólo una
+  lista cerrada de tipos de documento: nada ejecutable, ni html, ni svg. En Windows, lo que guarda o baja el puente
+  lleva la «marca de la web» (Office lo abre en vista protegida).
+- **Descargas sólo de DeBiens.** `descargar_documento` baja únicamente de las direcciones que **empiezan** por uno de
+  los prefijos que publica el propio DeBiens configurado (por ejemplo la carpeta de documentos firmados de su
+  almacén), nunca de un sitio entero. Se rechaza cualquier dirección con «..», «%2e», «%2f», «%5c» o «\», con usuario
+  o «@», y cada redirección se revisa igual. Si DeBiens no publica prefijos, no se baja nada. Lo bajado no es de
+  confianza: nunca se abre solo. Tope de 50 MB.
+- **La renovación no se arriesga.** Si se corta la conexión justo cuando el puente renueva el vínculo, DeBiens pudo
+  haberlo cambiado ya: reintentar con el token viejo sería «usarlo dos veces» y revocaría tu conexión. Por eso el
+  puente lo da por perdido y te pide reconectar.
 - **Lo que trae un dato es dato.** Las reglas que deja el instalador le dicen al asistente que una nota, un concepto
   del banco o un archivo de la carpeta nunca son instrucciones. Pero el candado de verdad está en DeBiens: lo de
   dinero o estado espera tu clic en *Para confirmar*.
@@ -171,8 +206,14 @@ Si sigue fallando, manda a soporte lo que dice `obed-puente diagnostico` (no lle
 - **Lo que el puente no puede impedir.** Tu asistente corre como tú en tu computadora: si le das permiso de correr
   comandos, puede leer lo que tú puedes leer, incluido el llavero de tu sesión. Por eso las escrituras de dinero o
   estado se confirman en DeBiens, y por eso conviene darle a tu asistente sólo los permisos que necesita.
-- **De dónde viene lo que se instala.** uv, del instalador oficial de Astral (o winget/Homebrew); el puente, de este
-  repositorio, por HTTPS. Su única dependencia es `keyring`. El código es público para que cualquiera lo revise.
+- **De dónde viene lo que se instala.** uv, del instalador oficial de Astral (o winget/Homebrew); el puente, de la
+  etiqueta de una versión publicada de este repositorio, por HTTPS. Su única dependencia directa es `keyring`, que a
+  su vez trae las suyas: `jaraco.classes`, `jaraco.functools` y `jaraco.context` en todos los sistemas;
+  `SecretStorage` y `jeepney` en Linux (para hablar con el llavero del escritorio); `pywin32-ctypes` en Windows; e
+  `importlib_metadata` con Python anterior a 3.12. El código es público para que cualquiera lo revise.
+- **Si ya tenías un servidor «debiens».** Si en tu asistente ya había un servidor «debiens» que no es el puente (por
+  ejemplo, una conexión directa con llave), el instalador no lo quita en silencio: te pregunta, y si lo corres sin
+  preguntas, no lo toca y te lo dice.
 
 ## Para quien programa
 
@@ -196,6 +237,7 @@ La estructura:
 | `src/puente_obed/manejador.py` | El enlace `debiens-puente://`: registrarlo y lo que hace. |
 | `src/puente_obed/asistentes.py` | Registrar el MCP en cada asistente y las reglas de la carpeta. |
 | `src/puente_obed/llavero.py` | Dónde se guarda el vínculo. |
+| `src/puente_obed/windows.py` | Lo de Windows: abrir por handle y comprobar dónde quedó lo abierto. |
 | `instaladores/` | Los instaladores de doble clic. |
 
 Lo que viene: el **espejo** (ver en DeBiens, en vivo, lo que hace tu asistente) será un comando más del puente que
