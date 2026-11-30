@@ -165,8 +165,11 @@ def _registrar_linux(comando: list[str], ensayo: bool) -> list[str]:
         ruta.unlink()
     ruta.write_text(contenido_desktop(comando), encoding="utf-8")
     if shutil.which("xdg-mime"):
-        subprocess.run(["xdg-mime", "default", ruta.name, f"x-scheme-handler/{ESQUEMA}"], capture_output=True)
-        hecho.append("xdg-mime: predeterminado para debiens-puente://")
+        r = subprocess.run(["xdg-mime", "default", ruta.name, f"x-scheme-handler/{ESQUEMA}"], capture_output=True)
+        if r.returncode == 0:
+            hecho.append("xdg-mime: predeterminado para debiens-puente://")
+        else:
+            hecho.append("xdg-mime no lo aceptó; tu escritorio lo tomará del archivo .desktop")
     if shutil.which("update-desktop-database"):
         subprocess.run(["update-desktop-database", str(ruta.parent)], capture_output=True)
     return hecho
