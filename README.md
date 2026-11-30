@@ -208,7 +208,7 @@ reciente: si el tuyo no tiene alguna de estas opciones, el pedido termina dicié
 
 **La cuarentena.** El puente lleva una foto de la configuración de asistentes que hay en tu carpeta de trabajo
 (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.vscode/`, `.mcp.json`… la lista de abajo, en cualquier nivel, y
-también los ganchos `.git/hooks/` y la configuración `.git/config` de git, que corren solos): de cada archivo, su tamaño,
+también los ganchos `.git/hooks/`, la configuración `.git/config` y los remotos viejos `.git/remotes/` y `.git/branches/` de git, que corren solos o deciden adónde sube un `git push`): de cada archivo, su tamaño,
 sus fechas y una huella de su contenido (cambiar el contenido sin cambiar el tamaño ni la fecha no la engaña). Lo que
 tu asistente (Claude Code o Codex) cree o cambie ahí lo **mueve** al terminar a `.puente-obed-cuarentena/<fecha>/`, con
 un nombre que ya no tiene efecto (`….cuarentena`) y sin borrar ni pisar nada, y te lo dice en DeBiens. Si era un
@@ -227,8 +227,10 @@ toda caja. Y una rama sólo puede apuntar (`remote`, `pushremote`) a un remoto d
 «.» ni a una ruta. Si cambió en cualquier otra cosa (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
 `core.pager`, `core.editor`, los `uploadpack`/`receivepack`/`proxy` de un remoto, `http.*`, `credential.*`,
 `url.*.insteadOf`, alias, filtros, `include`…), o en algo que el puente no entiende, va a cuarentena: devuélvelo a mano
-si era tuyo. Se quede o no, la nota de DeBiens (y la terminal) dice **qué remotos cambiaron**, antes → después. Lo de
-`.vscode/` siempre va a cuarentena (sus tareas y ajustes pueden correr cosas al abrir la carpeta).
+si era tuyo. Se quede o no, la nota de DeBiens (y la terminal) dice **qué remotos cambiaron**, antes → después. Las
+formas viejas de los remotos, `.git/remotes/` y `.git/branches/` (que `git push <nombre>` todavía usa y nadie usa hoy),
+van **siempre** a cuarentena si aparecen o cambian. Lo de `.vscode/` siempre va a cuarentena (sus tareas y ajustes
+pueden correr cosas al abrir la carpeta).
 
 Si la carpeta de trabajo **no se puede revisar entera** (más de 100,000 archivos y carpetas, más de 24 niveles, o una
 carpeta que no se deja leer), o algo no se pudo poner en cuarentena, **el chat no corre pedidos** hasta que lo

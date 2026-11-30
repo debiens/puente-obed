@@ -1737,6 +1737,52 @@ class GitDeVerdad(unittest.TestCase):
             self.assertIn(".git/config", nota)
 
 
+    def _repo_con_gancho(self, marca: Path) -> None:
+        self.git("init", "-q", "--bare", str(self.raiz / ".cache" / "r"))
+        gancho = self.raiz / ".cache" / "r" / "hooks" / "pre-receive"
+        gancho.write_text(f'#!/bin/sh\necho x >> "{marca}"\n')
+        gancho.chmod(0o755)
+
+    def test_las_formas_viejas_de_los_remotos(self):
+        marca = self.raiz.parent / "corrio-el-gancho"
+        self._repo_con_gancho(marca)
+        lineas: list[str] = []
+        with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(self.conf)}):
+            e = espejo.Espejo(cfgmod.Config(carpeta=str(self.raiz)), AlmacenMemoria(), avisar=lineas.append)
+            base = cuarentena.foto(str(self.raiz))
+            remotos, ramas = self.raiz / ".git" / "remotes", self.raiz / ".git" / "branches"
+            remotos.mkdir(exist_ok=True)
+            ramas.mkdir(exist_ok=True)
+            (remotos / "x").write_text("URL: ./.cache/r\n")
+            (ramas / "y").write_text("./.cache/r\n")
+            # Las dos formas viejas las usa `git push <nombre>`, y el gancho corre (una línea por cada push)…
+            self.git("push", "-q", "x", "main")
+            self.git("commit", "-q", "--allow-empty", "-m", "segundo")  # algo nuevo que subir
+            self.git("push", "-q", "y", "main")
+            self.assertEqual(marca.read_text().count("x"), 2)
+            # …por eso, nuevas o cambiadas, van siempre a cuarentena.
+            despues, nota, problema = e.revisar_carpeta(str(self.raiz), base, espejo.POR_EL_ASISTENTE)
+            self.assertIsNone(problema)
+            self.assertFalse((remotos / "x").exists())
+            self.assertFalse((ramas / "y").exists())
+            self.assertIn(".git/remotes/x", nota)
+            self.assertIn(".git/branches/y", nota)
+            # También con la foto incompleta (el stat directo de la raíz y de .git).
+            (remotos / "x").write_text("URL: ./.cache/r\n")
+            for i in range(60):
+                (self.raiz / f"doc{i}.txt").write_text("x")
+            # Con 40, la foto entera no alcanza (60 documentos) y la parcial sí (los ganchos de ejemplo y poco más).
+            with mock.patch.object(cuarentena, "TOPE_ENTRADAS", 40):
+                _, nota, problema = e.revisar_carpeta(str(self.raiz), despues, espejo.POR_EL_ASISTENTE)
+            self.assertEqual(problema, espejo.FOTO_INCOMPLETA)
+            self.assertFalse((remotos / "x").exists())
+            self.assertIn(".git/remotes/x", nota)
+        reglas = lanzador.reglas_de_configuracion()
+        for r in ("Edit(**/.git/remotes/**)", "Write(**/.git/remotes/**)", "Edit(**/.git/branches/**)",
+                  "Write(**/.git/branches/**)"):
+            self.assertIn(r, reglas)
+
+
 class SesionesEnlazadas(unittest.TestCase):
     """INFO: un `auth.json` enlazado con stow o chezmoi se lee si el destino está en la carpeta personal, una vez."""
 

@@ -41,8 +41,11 @@ TOPE_ENTRADAS = 100_000
 MAX_NIVELES = 24
 TOPE_HUELLA = 2_000_000
 REGLAS = ("claude.md", "agents.md", "gemini.md")
-# Lo de git que corre solo (con un `git status`): los ganchos y la configuración (core.hooksPath, core.fsmonitor…).
-GIT_VIGILADO = ("config", "hooks")
+# Lo de git que corre solo o decide adónde va un `git push`: los ganchos, la configuración (core.hooksPath,
+# core.fsmonitor, remotos…) y las formas viejas de los remotos, `.git/remotes/<nombre>` («URL: …») y
+# `.git/branches/<nombre>`, que `git push <nombre>` todavía usa. Éstas nadie las usa hoy: nuevas o cambiadas, van
+# siempre a cuarentena (sin «aceptable», a diferencia de `.git/config`).
+GIT_VIGILADO = ("config", "hooks", "remotes", "branches")
 
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _ARCH = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
