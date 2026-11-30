@@ -60,16 +60,19 @@ class Foto:
     entradas: dict[str, list] = field(default_factory=dict)
     completa: bool = True
     vistas: int = 0
+    remotos: dict[str, dict] = field(default_factory=dict)  # «…/.git/config» → sus remotos (para decir qué cambió)
 
     def a_dict(self) -> dict:
-        return {"entradas": self.entradas, "completa": self.completa}
+        return {"entradas": self.entradas, "completa": self.completa, "remotos": self.remotos}
 
     @classmethod
     def de_dict(cls, d: object) -> "Foto | None":
         if not isinstance(d, dict) or not isinstance(d.get("entradas"), dict):
             return None
         entradas = {k: v for k, v in d["entradas"].items() if isinstance(k, str) and isinstance(v, list) and len(v) == 6}
-        return cls(entradas=entradas, completa=d.get("completa") is True)
+        remotos = d.get("remotos") if isinstance(d.get("remotos"), dict) else {}
+        return cls(entradas=entradas, completa=d.get("completa") is True,
+                   remotos={k: v for k, v in remotos.items() if isinstance(k, str) and isinstance(v, dict)})
 
 
 def es_git(nombre: str) -> bool:
@@ -149,6 +152,16 @@ def _datos_fd(fd: int, nombre: str, st: os.stat_result) -> list:
     return [stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, h]
 
 
+def _registrar_fd(f: Foto, fd: int, nombre: str, ps: list[str], st: os.stat_result) -> None:
+    rel = "/".join(ps)
+    f.entradas[rel] = _datos_fd(fd, nombre, st)
+    if es_git_config(rel) and stat.S_ISREG(st.st_mode):
+        try:
+            f.remotos[rel] = remotos_de(leer_seguro(nombre, TOPE_HUELLA, dir_fd=fd).decode("utf-8"))
+        except (OSError, UnicodeDecodeError):
+            pass
+
+
 def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, solo: tuple | None) -> None:
     try:
         nombres = os.listdir(fd)
@@ -175,7 +188,7 @@ def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, 
         es_dir = stat.S_ISDIR(st.st_mode)
         es = (dentro or vigilado(ps) or (es_git(nombre) and not es_dir)) and not inerte(ps)
         if es:
-            f.entradas["/".join(ps)] = _datos_fd(fd, nombre, st)
+            _registrar_fd(f, fd, nombre, ps, st)
         if not es_dir:
             continue
         if nivel + 1 >= MAX_NIVELES:
@@ -316,6 +329,16 @@ def _datos_ruta(ruta: str, st: os.stat_result) -> list:
     return [stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, h]
 
 
+def _registrar_ruta(f: Foto, ruta: str, ps: list[str], st: os.stat_result) -> None:
+    rel = "/".join(ps)
+    f.entradas[rel] = _datos_ruta(ruta, st)
+    if es_git_config(rel) and stat.S_ISREG(st.st_mode):
+        try:
+            f.remotos[rel] = remotos_de(leer_seguro(ruta, TOPE_HUELLA).decode("utf-8"))
+        except (OSError, UnicodeDecodeError):
+            pass
+
+
 def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: Foto, solo: tuple | None) -> None:
     if not _sin_enlaces(raiz, partes):
         f.completa = False
@@ -346,7 +369,7 @@ def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: F
         es_dir = stat.S_ISDIR(st.st_mode) and not es_enlace(st)
         es = (dentro or vigilado(ps) or (es_git(nombre) and not es_dir)) and not inerte(ps)
         if es:
-            f.entradas["/".join(ps)] = _datos_ruta(ruta, st)
+            _registrar_ruta(f, ruta, ps, st)
         if not es_dir:
             continue
         if nivel + 1 >= MAX_NIVELES:
@@ -437,13 +460,14 @@ def aislar(raiz: str, rutas: list[str]) -> tuple[list[str], str | None, list[str
 def base_sin(despues: Foto, antes: Foto, pendientes: list[str]) -> Foto:
     """La foto que queda como línea base: la de ahora, pero lo que no se pudo mover se deja como estaba antes (o fuera),
     para que la próxima revisión lo vuelva a ver."""
-    entradas = dict(despues.entradas)
+    entradas, remotos = dict(despues.entradas), dict(despues.remotos)
     for r in pendientes:
-        if r in antes.entradas:
-            entradas[r] = antes.entradas[r]
-        else:
-            entradas.pop(r, None)
-    return Foto(entradas=entradas, completa=despues.completa)
+        for nuevo, viejo in ((entradas, antes.entradas), (remotos, antes.remotos)):
+            if r in viejo:
+                nuevo[r] = viejo[r]
+            else:
+                nuevo.pop(r, None)
+    return Foto(entradas=entradas, completa=despues.completa, remotos=remotos)
 
 
 def tocan_reglas(rutas: list[str]) -> bool:
@@ -503,7 +527,7 @@ def _parcial_fd(fd: int, partes: list[str], nombre: str, f: Foto) -> None:
         finally:
             os.close(hijo)
         return
-    f.entradas["/".join(ps)] = _datos_fd(fd, nombre, st)
+    _registrar_fd(f, fd, nombre, ps, st)
     if es_dir:
         try:
             hijo = os.open(nombre, _DIR, dir_fd=fd)
@@ -534,7 +558,7 @@ def _parcial_ruta(raiz: str, partes: list[str], nombre: str, f: Foto) -> None:  
         for n in GIT_VIGILADO:
             _parcial_ruta(raiz, ps, n, f)
         return
-    f.entradas["/".join(ps)] = _datos_ruta(ruta, st)
+    _registrar_ruta(f, ruta, ps, st)
     if es_dir:
         _recorrer_rutas(raiz, ps, True, len(ps), f, None)
 
@@ -575,33 +599,141 @@ _GIT_SEGURO = {
     "push": {"default", "autosetupremote"},
     "extensions": {"objectformat"},
 }
+_CON_SUBSECCION = ("remote", "branch")
 _SECCION_GIT = re.compile(r'\[\s*([A-Za-z0-9-]+)(?:\s+"((?:[^"\\\n]|\\.)*)")?\s*\]\s*(?:[#;].*)?')
 _CLAVE_GIT = re.compile(r"([A-Za-z][A-Za-z0-9-]*)\s*(?:=(.*))?")
+# El nombre de un remoto: como lo acepta git para un nombre (sin «/», que lo volvería una ruta), y nunca «.» ni «..».
+_NOMBRE_REMOTO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_ESQUEMAS_RED = ("https://", "http://", "ssh://", "git://")
+_SCP = re.compile(r"(?:([^@/:]+)@)?([^@/:]+):(.*)", re.DOTALL)
+_ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "b": "\b"}
+_BOOLEANOS = {"true", "false", "yes", "no", "on", "off", "1", "0"}
 
 
-def git_config_seguro(texto: str) -> bool:
-    seccion = None
+def _valor_git(crudo: str) -> str | None:
+    """El valor que ve git: sin comillas, con sus escapes y sin el comentario del final. None si no se entiende."""
+    salida, comillas, i, t = [], False, 0, crudo.strip()
+    while i < len(t):
+        c = t[i]
+        if c == "\\":
+            if i + 1 >= len(t) or t[i + 1] not in _ESCAPES:
+                return None
+            salida.append(_ESCAPES[t[i + 1]])
+            i += 2
+            continue
+        if c == '"':
+            comillas = not comillas
+        elif not comillas and c in "#;":
+            break
+        else:
+            salida.append(c)
+        i += 1
+    return None if comillas else "".join(salida).rstrip()
+
+
+def leer_git_config(texto: str) -> list[tuple[str, str | None, str, str | None]] | None:
+    """[(sección, subsección, clave, valor)] como lo lee git (sección y clave en minúsculas; un valor None es una clave
+    sin «=», que git toma como verdadero). None si algo no se entiende (y entonces no se acepta)."""
+    seccion: str | None = None
+    sub: str | None = None
+    salida = []
     for linea in texto.splitlines():
         t = linea.strip()
         if not t or t[0] in "#;":
             continue
         if t.endswith("\\"):
-            return False  # una línea que sigue en la siguiente: no se revisa, se aísla
+            return None  # una línea que sigue en la siguiente
         if t.startswith("["):
             m = _SECCION_GIT.fullmatch(t)
-            if not m or m.group(1).lower() not in _GIT_SEGURO:
-                return False
+            if not m:
+                return None
             seccion = m.group(1).lower()
-            if m.group(2) is not None and seccion not in ("remote", "branch"):
-                return False
+            sub = re.sub(r"\\(.)", r"\1", m.group(2)) if m.group(2) is not None else None
             continue
         m = _CLAVE_GIT.fullmatch(t)
-        if not m or seccion is None or m.group(1).lower() not in _GIT_SEGURO[seccion]:
+        if not m or seccion is None:
+            return None
+        valor = None
+        if m.group(2) is not None:
+            valor = _valor_git(m.group(2))
+            if valor is None:
+                return None
+        salida.append((seccion, sub, m.group(1).lower(), valor))
+    return salida
+
+
+def url_de_red(u: str | None) -> bool:
+    """Sólo direcciones de RED: `https://`, `http://`, `ssh://`, `git://`, o el estilo scp (`usuario@host:ruta`,
+    `host:ruta`) con un host sin «/», que no empiece con «-» y que no sea una sola letra (la unidad `C:` de Windows).
+    Nada de rutas locales (ahí git corre los ganchos de ese repositorio), `file://`, `algo::` (ayudantes de transporte)
+    ni algo que empiece con «-» (sería una opción)."""
+    if not u or u.startswith("-") or "::" in u or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in u):
+        return False
+    if "://" in u:
+        if not u.lower().startswith(_ESQUEMAS_RED):
             return False
-        valor = (m.group(2) or "").strip().strip('"').lower()
-        if seccion == "remote" and m.group(1).lower() in ("url", "pushurl") and valor.startswith(("ext::", "fd::")):
+        autoridad = u.split("://", 1)[1].split("/", 1)[0]
+        usuario, _, host = autoridad.rpartition("@")
+        return bool(host) and not host.startswith("-") and not usuario.startswith("-")
+    m = _SCP.fullmatch(u)
+    if not m:
+        return False
+    usuario, host = m.group(1) or "", m.group(2)
+    return len(host) > 1 and not host.startswith("-") and not usuario.startswith("-")
+
+
+def git_config_seguro(texto: str) -> bool:
+    """¿Este `.git/config` sólo tiene lo que no hace correr nada? Claves de la lista cerrada; remotos con un nombre
+    normal y direcciones de red; ramas que apuntan a un `[remote]` de este mismo archivo (nunca «.» ni una ruta)."""
+    entradas = leer_git_config(texto)
+    if entradas is None:
+        return False
+    remotos = {sub for sec, sub, _, _ in entradas if sec == "remote" and sub is not None}
+    if not all(_NOMBRE_REMOTO.fullmatch(r) for r in remotos):
+        return False
+    for sec, sub, clave, valor in entradas:
+        if sec not in _GIT_SEGURO or clave not in _GIT_SEGURO[sec]:
+            return False
+        if (sub is not None) != (sec in _CON_SUBSECCION):
+            return False
+        if sec == "remote" and clave in ("url", "pushurl") and not url_de_red(valor):
+            return False
+        if sec == "branch" and clave in ("remote", "pushremote") and (valor not in remotos):
+            return False
+        if sec == "remote" and clave == "tagopt" and valor not in ("--no-tags", "--tags"):
+            return False
+        if clave == "rebase" and valor is not None and valor.lower() not in _BOOLEANOS | {"merges"}:
             return False
     return True
+
+
+def remotos_de(texto: str) -> dict[str, dict[str, list[str]]]:
+    """{remoto: {"url": [...], "pushurl": [...]}} de un `.git/config` (para decir qué cambió). Vacío si no se entiende."""
+    salida: dict[str, dict[str, list[str]]] = {}
+    for sec, sub, clave, valor in leer_git_config(texto) or []:
+        if sec == "remote" and sub is not None and clave in ("url", "pushurl"):
+            salida.setdefault(sub, {}).setdefault(clave, []).append(valor or "")
+    return salida
+
+
+def cambios_de_remotos(antes: dict, despues: dict) -> list[str]:
+    """«origin: https://a → https://b», «upstream: (nuevo) git@h:r», «viejo: (quitado; era …)»."""
+    def como(r: dict) -> str:
+        t = " ".join(r.get("url", [])) or "(sin dirección)"
+        return t + (f" (para subir: {' '.join(r['pushurl'])})" if r.get("pushurl") else "")
+
+    lineas = []
+    for nombre in sorted(set(antes) | set(despues)):
+        a, d = antes.get(nombre), despues.get(nombre)
+        if a == d:
+            continue
+        if a is None:
+            lineas.append(f"{nombre}: (nuevo) {como(d)}")
+        elif d is None:
+            lineas.append(f"{nombre}: (quitado; era {como(a)})")
+        else:
+            lineas.append(f"{nombre}: {como(a)} → {como(d)}")
+    return lineas
 
 
 def es_git_config(rel: str) -> bool:

@@ -29,7 +29,7 @@ import re
 import threading
 from pathlib import Path
 
-from puente_obed.config import leer_seguro
+from puente_obed.config import ArchivoRaro, leer_seguro
 
 OCULTO = "‹oculto›"
 
@@ -121,14 +121,42 @@ def rutas_de_sesiones() -> list[Path]:
             (Path(claude) if claude else Path.home() / ".claude") / ".credentials.json"]
 
 
+def _destino_de_enlace(ruta: os.PathLike | str) -> str | None:
+    """Un enlace legítimo (stow, chezmoi): se resuelve UNA vez y sólo vale si el destino está dentro de la carpeta
+    personal y no pasa por otro enlace (su ruta real es él mismo). Si no, None."""
+    try:
+        if not os.path.islink(ruta):
+            return None
+        destino = os.path.normpath(os.path.join(os.path.dirname(os.fspath(ruta)), os.readlink(ruta)))
+        casa = os.path.realpath(str(Path.home()))
+    except (OSError, RuntimeError):
+        return None
+    if os.path.realpath(destino) != destino or not destino.startswith(casa + os.sep):
+        return None
+    return destino
+
+
 def valores_de_sesiones(rutas: list[Path] | None = None) -> list[str]:
     """Los textos de 16 o más caracteres dentro de esos JSON (tokens de acceso, de renovación, de identidad, llaves).
-    Lo que no se puede leer (no existe, no es un archivo normal, es enorme o no es JSON) se salta."""
+    Lo que no se puede leer (no existe, no es un archivo normal, es enorme o no es JSON) se salta. Un enlace se sigue
+    sólo una vez y sólo hacia la carpeta personal (`_destino_de_enlace`)."""
     valores: list[str] = []
     for ruta in rutas if rutas is not None else rutas_de_sesiones():
         try:  # sin seguir un enlace, sin colgarse en una tubería y con tope (lo pudo plantar un asistente)
-            datos = json.loads(leer_seguro(ruta, TOPE_ARCHIVO_SESION).decode("utf-8"))
-        except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+            crudo = leer_seguro(ruta, TOPE_ARCHIVO_SESION)
+        except ArchivoRaro:
+            destino = _destino_de_enlace(ruta)
+            try:
+                crudo = leer_seguro(destino, TOPE_ARCHIVO_SESION) if destino else None
+            except OSError:
+                crudo = None
+            if crudo is None:
+                continue
+        except OSError:
+            continue
+        try:
+            datos = json.loads(crudo.decode("utf-8"))
+        except (ValueError, RecursionError, UnicodeDecodeError):
             continue
         pila = [datos]
         while pila:

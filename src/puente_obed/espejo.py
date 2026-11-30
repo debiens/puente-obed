@@ -785,12 +785,12 @@ class Espejo:
             nota = None
             if base is not None:
                 parcial = cuarentena.foto_parcial(carpeta)
-                nota, _, _ = self._aislar(carpeta, cuarentena.cambios_parciales(base, parcial), parcial, quien)
+                nota, _, _ = self._aislar(carpeta, cuarentena.cambios_parciales(base, parcial), parcial, base, quien)
             return None, nota, FOTO_INCOMPLETA
         rutas = cuarentena.cambios(base, ahora) if base is not None else []
         if not rutas:
             return ahora, None, None
-        nota, movidas, saltadas = self._aislar(carpeta, rutas, ahora, quien)
+        nota, movidas, saltadas = self._aislar(carpeta, rutas, ahora, base, quien)
         if saltadas:
             # Los nombres vienen de la carpeta (los pone cualquiera): sin controles, que también van a la terminal.
             return None, nota, NO_PUDE_AISLAR.format(tr.para_terminal(", ".join(saltadas[:10]), 300))
@@ -801,10 +801,17 @@ class Espejo:
         # bueno: la siguiente revisión lo vuelve a ver.
         return cuarentena.base_sin(despues, base, [r for r in movidas if r in despues.entradas]), nota, None
 
-    def _aislar(self, carpeta: str, rutas: list[str], foto: cuarentena.Foto, quien: str
+    def _aislar(self, carpeta: str, rutas: list[str], foto: cuarentena.Foto, base: cuarentena.Foto, quien: str
                 ) -> tuple[str | None, list[str], list[str]]:
         """(la nota, lo que se movió, lo que no se pudo mover). Un `.git/config` que sólo cambió en claves que no hacen
-        correr nada (remotos, ramas, datos de usuario) se deja en su lugar: moverlo dejaría el repositorio sin remotos."""
+        correr nada (remotos de red, ramas que apuntan a ellos, datos de usuario) se deja en su lugar: moverlo dejaría
+        el repositorio sin remotos. Se acepte o no, la nota dice qué remotos cambiaron (antes → después)."""
+        remotos = []
+        for r in rutas:
+            if cuarentena.es_git_config(r):
+                lineas = cuarentena.cambios_de_remotos(base.remotos.get(r, {}), foto.remotos.get(r, {}))
+                if lineas:
+                    remotos.append(f"Cambiaron los remotos de git en {r}: " + "; ".join(lineas) + ".")
         aceptadas = [r for r in rutas if cuarentena.es_git_config(r)
                      and cuarentena.git_config_aceptable(carpeta, r, foto.entradas.get(r))]
         rutas = [r for r in rutas if r not in aceptadas]
@@ -826,8 +833,12 @@ class Espejo:
             partes.append(texto)
             self.avisar("  Cuarentena: " + tr.para_terminal(", ".join(movidas), 160) + f" → {donde}/")
         if aceptadas:
-            partes.append("Cambió " + ", ".join(aceptadas) + " (sólo remotos, ramas o datos de usuario de git, que no "
-                          "corren nada): lo dejé en su lugar.")
+            partes.append("Cambió " + ", ".join(aceptadas) + " (sólo remotos de red, ramas o datos de usuario de git, "
+                          "que no corren nada): lo dejé en su lugar.")
+        for texto in remotos:
+            partes.append(texto)
+            # En la terminal, sin credenciales (una dirección puede llevar un token) ni controles.
+            self.avisar("  " + tr.para_terminal(self.oc(texto), 300))
         return (" ".join(partes) or None), movidas, saltadas
 
     def revisar_al_arrancar(self) -> None:

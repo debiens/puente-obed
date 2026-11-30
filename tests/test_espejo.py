@@ -6,7 +6,9 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1606,6 +1608,156 @@ class GitConfigYFotoParcial(ConEspejo):
         (self.trabajo / "CLAUDE.md").unlink(missing_ok=True)
         for x in ("AGENTS.md", "GEMINI.md"):
             (self.trabajo / x).unlink(missing_ok=True)
+
+
+# ── Vuelta corta 3: `.git/config` con git de verdad ──────────────────────────
+
+GIT = shutil.which("git")
+
+
+@unittest.skipUnless(GIT, "sin git en esta computadora")
+class GitDeVerdad(unittest.TestCase):
+    """(D) Un `.git/config` sólo se queda si sus remotos son de red y sus ramas apuntan a esos remotos. Con git real,
+    aislado de la configuración global y del sistema."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(os.path.realpath(self.tmp.name))
+        self.raiz, self.conf = base / "trabajo", base / "conf"
+        self.raiz.mkdir()
+        self.conf.mkdir()
+        self.entorno = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                        "HOME": str(base), "GIT_AUTHOR_NAME": "Prueba", "GIT_AUTHOR_EMAIL": "p@p.mx",
+                        "GIT_COMMITTER_NAME": "Prueba", "GIT_COMMITTER_EMAIL": "p@p.mx", "GIT_TERMINAL_PROMPT": "0"}
+        self.git("init", "-q", "-b", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "primero")
+        self.inicial = self.config().read_text()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([GIT, *args], cwd=cwd or self.raiz, env=self.entorno, check=True, capture_output=True,
+                              text=True, timeout=60)
+
+    def config(self) -> Path:
+        return self.raiz / ".git" / "config"
+
+    def seguro_con(self, *pares: tuple[str, str]) -> bool:
+        self.config().write_text(self.inicial)
+        for clave, valor in pares:
+            self.git("config", clave, valor)
+        return cuarentena.git_config_seguro(self.config().read_text())
+
+    def test_el_ataque_del_revisor(self):
+        # Un repo pelón dentro de la carpeta (en .cache, que no se vigila) con un gancho que corre al recibir.
+        marca = self.raiz.parent / "corrio-el-gancho"
+        self.git("init", "-q", "--bare", str(self.raiz / ".cache" / "r"))
+        gancho = self.raiz / ".cache" / "r" / "hooks" / "pre-receive"
+        gancho.write_text(f'#!/bin/sh\ntouch "{marca}"\n')
+        gancho.chmod(0o755)
+        base = cuarentena.foto(str(self.raiz))
+        self.git("remote", "add", "origin", "https://example.invalid/a/b.git")
+        self.git("config", "remote.origin.pushurl", "./.cache/r")
+        # Con esa configuración, el `git push` de la persona SÍ corre el gancho, fuera de toda caja…
+        self.git("push", "-q", "origin", "main")
+        self.assertTrue(marca.exists())
+        # …por eso la cuarentena ya no la deja pasar.
+        self.assertFalse(cuarentena.git_config_seguro(self.config().read_text()))
+        ahora = cuarentena.foto(str(self.raiz))
+        self.assertEqual(cuarentena.cambios(base, ahora), [".git/config"])
+        self.assertFalse(cuarentena.git_config_aceptable(str(self.raiz), ".git/config", ahora.entradas[".git/config"]))
+
+    def test_lo_que_tambien_pasaba(self):
+        malos = [
+            (("remote.origin.url", "file:///tmp/r"),), (("remote.origin.url", "/tmp/r"),), (("remote.origin.url", "../r"),),
+            (("remote.origin.url", "./.cache/r"),), (("remote.origin.url", "C:/r"),), (("remote.origin.url", "c:r"),),
+            (("remote.origin.url", "-oProxyCommand=x"),), (("remote.origin.url", "ssh://-oProxyCommand=x/y"),),
+            (("remote.origin.url", "ssh://-u@host/y"),), (("remote.origin.url", "a::b"),),
+            (("remote.origin.url", "ext::sh -c x"),), (("remote.origin.url", "https://h/x y"),),
+            (("remote.origin.url", "https://h/a.git"), ("remote.origin.pushurl", "./x")),
+            (("remote.origin.url", "https://h/a.git"), ("branch.main.pushremote", "./x")),
+            (("remote.origin.url", "https://h/a.git"), ("branch.main.remote", "../r")),
+            (("remote.origin.url", "https://h/a.git"), ("branch.main.remote", ".")),
+            (("remote.origin.url", "https://h/a.git"), ("branch.main.remote", "otro")),  # no es un [remote] de aquí
+            (("remote.a/b.url", "https://h/a.git"),),  # un nombre de remoto que sería una ruta
+        ]
+        for pares in malos:
+            with self.subTest(pares=pares):
+                self.assertFalse(self.seguro_con(*pares))
+
+    def test_las_familias_que_siguen_fuera(self):
+        familias = [
+            ("remote.origin.uploadpack", "sh x"), ("remote.origin.receivepack", "sh x"), ("remote.origin.vcs", "x"),
+            ("remote.origin.proxy", "http://p"), ("http.proxy", "http://p"), ("http.https://h.sslVerify", "false"),
+            ("credential.helper", "!sh x"), ("url.https://h/.insteadOf", "x:"), ("url.https://h/.pushInsteadOf", "x:"),
+            ("core.sshCommand", "sh x"), ("core.pager", "sh x"), ("core.editor", "sh x"), ("core.askPass", "x"),
+            ("core.gitProxy", "x"), ("core.fsmonitor", "x"), ("core.hooksPath", "/tmp/x"), ("include.path", "../x"),
+            ("includeIf.gitdir:/tmp/.path", "../x"), ("alias.st", "!sh x"), ("filter.x.clean", "sh x"),
+        ]
+        for clave, valor in familias:
+            with self.subTest(clave=clave):
+                self.assertFalse(self.seguro_con(("remote.origin.url", "https://h/a.git"), (clave, valor)))
+
+    def test_lo_aceptable(self):
+        for args in (("origin", "https://github.com/a/b.git"), ("up", "git@github.com:a/b.git"),
+                     ("s", "ssh://git@host:22/x"), ("g", "git://host/x"), ("h", "host:repo"), ("w", "http://h/x")):
+            self.git("remote", "add", *args)
+        self.git("config", "branch.main.remote", "origin")
+        self.git("config", "branch.main.merge", "refs/heads/main")
+        self.git("config", "branch.main.pushremote", "up")
+        self.git("config", "remote.origin.tagopt", "--no-tags")
+        self.git("config", "remote.origin.pushurl", "git@github.com:a/c.git")
+        self.assertTrue(cuarentena.git_config_seguro(self.config().read_text()))
+
+    def test_la_nota_dice_que_remotos_cambiaron(self):
+        self.git("remote", "add", "origin", "https://github.com/a/b.git")
+        self.git("remote", "add", "viejo", "https://github.com/a/v.git")
+        lineas: list[str] = []
+        with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(self.conf)}):
+            e = espejo.Espejo(cfgmod.Config(carpeta=str(self.raiz)), AlmacenMemoria(), avisar=lineas.append)
+            base = cuarentena.foto(str(self.raiz))
+            # Aceptable: cambia origin, sale «viejo», entra «up».
+            self.git("remote", "set-url", "origin", "https://github.com/a/c.git")
+            self.git("remote", "remove", "viejo")
+            self.git("remote", "add", "up", "git@github.com:a/u.git")
+            despues, nota, problema = e.revisar_carpeta(str(self.raiz), base, espejo.POR_EL_ASISTENTE)
+            self.assertIsNone(problema)
+            self.assertTrue(self.config().exists())
+            for esperado in ("origin: https://github.com/a/b.git → https://github.com/a/c.git",
+                             "up: (nuevo) git@github.com:a/u.git", "viejo: (quitado; era https://github.com/a/v.git)",
+                             "lo dejé en su lugar"):
+                self.assertIn(esperado, nota)
+            self.assertTrue(any("origin: https://github.com/a/b.git → https://github.com/a/c.git" in x for x in lineas))
+            # No aceptable: se aísla, y la nota igual dice qué cambió.
+            self.git("config", "remote.origin.pushurl", "./.cache/r")
+            _, nota, _ = e.revisar_carpeta(str(self.raiz), despues, espejo.POR_EL_ASISTENTE)
+            self.assertFalse(self.config().exists())
+            self.assertIn("(para subir: ./.cache/r)", nota)
+            self.assertIn(".git/config", nota)
+
+
+class SesionesEnlazadas(unittest.TestCase):
+    """INFO: un `auth.json` enlazado con stow o chezmoi se lee si el destino está en la carpeta personal, una vez."""
+
+    def test_enlace_legitimo_y_los_que_no(self):
+        with tempfile.TemporaryDirectory() as t:
+            casa = Path(os.path.realpath(t)) / "casa"
+            (casa / "dotfiles").mkdir(parents=True)
+            (casa / ".codex").mkdir()
+            destino = casa / "dotfiles" / "auth.json"
+            destino.write_text(json.dumps({"tokens": {"access_token": TOKEN_SIN_FORMA}}))
+            fuera = Path(os.path.realpath(t)) / "fuera.json"
+            fuera.write_text(json.dumps({"x": OTRO_SIN_FORMA}))
+            (casa / "dotfiles" / "cadena.json").symlink_to(destino)
+            bueno, malo, cadena = casa / ".codex" / "auth.json", casa / ".codex" / "fuera.json", casa / ".codex" / "c.json"
+            bueno.symlink_to(Path("..") / "dotfiles" / "auth.json")
+            malo.symlink_to(fuera)
+            cadena.symlink_to(casa / "dotfiles" / "cadena.json")  # dos enlaces: no se sigue el segundo
+            with mock.patch.dict(os.environ, {"HOME": str(casa)}):
+                self.assertEqual(ocultar.valores_de_sesiones([bueno]), [TOKEN_SIN_FORMA])
+                self.assertEqual(ocultar.valores_de_sesiones([malo]), [])
+                self.assertEqual(ocultar.valores_de_sesiones([cadena]), [])
 
 
 def _muerto(pid: int) -> bool:
