@@ -287,10 +287,44 @@ def cmd_espejo(*, sin_comandos: bool = False, fondo: bool = False, parar: bool =
               "No había un chat de Obed abierto en esta computadora.")
         return 0
     cfg = cfgmod.leer_config()
+    comandos = comandos_encendidos(cfg) and not sin_comandos
     if fondo:
         return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), avisar=espejo.avisar_en_bitacora(),
-                                    comandos=not sin_comandos, max_inactivo=espejo.INACTIVO_FONDO)
-    return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), comandos=not sin_comandos)
+                                    comandos=comandos, max_inactivo=espejo.INACTIVO_FONDO)
+    return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), comandos=comandos)
+
+
+def comandos_encendidos(cfg: cfgmod.Config) -> bool:
+    """★ Por omisión, el chat de Obed SIN comandos (lo recomendado): lo que pida la ventana de Obed sólo lee y escribe
+    en la carpeta de trabajo y usa DeBiens. Los comandos (y Codex, que los corre sin preguntar) se encienden AQUÍ, en
+    la computadora, con «obed-puente comandos si»: así, quien se hiciera de la sesión de DeBiens de la persona no
+    puede correr nada en su computadora si ella no lo encendió."""
+    return cfg.extra.get("comandos") is True
+
+
+def cmd_comandos(valor: str | None) -> int:
+    """`obed-puente comandos [si|no]`: ver o cambiar si el chat de Obed deja correr comandos en esta computadora."""
+    cfg = cfgmod.leer_config()
+    if valor is None:
+        print("Comandos en el chat de Obed: " + ("encendidos (cada uno te pide permiso en DeBiens)." if comandos_encendidos(cfg)
+                                                  else "apagados (lo recomendado): «obed-puente comandos si» los enciende."))
+        return 0
+    if valor not in ("si", "sí", "no"):
+        print("Escribe «obed-puente comandos si» o «obed-puente comandos no».")
+        return 2
+    cfg.extra["comandos"] = valor != "no"
+    cfgmod.guardar_config(cfg)
+    if cfg.extra["comandos"]:
+        print("Listo: tu asistente podrá correr comandos y abrir páginas, y CADA UNO te pedirá permiso en la ventana de "
+              "Obed de DeBiens (Codex también se ofrece: él no pregunta, corre los suyos en su caja de arena). Ojo: "
+              "quien pueda usar tu sesión de DeBiens podría pedirle cosas a tu asistente y contestar sus permisos.")
+    else:
+        print("Listo: el chat de Obed ya no deja correr comandos ni abrir páginas en esta computadora.")
+    from puente_obed import espejo
+
+    if espejo.chat_abierto():
+        print("El chat que está abierto lo toma al volver a abrirse: «obed-puente espejo --parar» y ábrelo otra vez.")
+    return 0
 
 
 def cmd_llave(proveedor: str, *, quitar: bool = False, pedir=getpass.getpass, avisar=print) -> int:
@@ -362,7 +396,8 @@ def cmd_diagnostico() -> int:
         from puente_obed import espejo as _espejo
 
         print("Chat de Obed en DeBiens: " + ("abierto en esta computadora" if _espejo.chat_abierto() else
-                                             "cerrado (se abre desde la ventana de Obed o con «obed-puente espejo»)"))
+                                             "cerrado (se abre desde la ventana de Obed o con «obed-puente espejo»)")
+              + "; comandos " + ("encendidos" if comandos_encendidos(cfg) else "apagados"))
     except Exception:  # el diagnóstico no se cae por esto
         pass
     hay = asistentes.encontrar()

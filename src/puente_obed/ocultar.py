@@ -42,10 +42,10 @@ _LETRA = re.compile(r"[A-Za-z]")
 _DIGITO = re.compile(r"[0-9]")
 
 
-def _reemplazo(m: re.Match) -> str:
+def _reemplazo(m: re.Match, largas: bool = True) -> str:
     larga = m.group("larga")
-    if larga is not None and not (_LETRA.search(larga) and _DIGITO.search(larga)):
-        return larga  # sólo letras o sólo dígitos: no parece una llave
+    if larga is not None and (not largas or not (_LETRA.search(larga) and _DIGITO.search(larga))):
+        return larga  # sólo letras o sólo dígitos (o en un permiso): no se toma por una llave
     return OCULTO
 
 
@@ -63,7 +63,10 @@ class Ocultador:
             with self._cerrojo:
                 self._exactos.add(valor)
 
-    def __call__(self, texto: str) -> str:
+    def __call__(self, texto: str, *, largas: bool = True) -> str:
+        """`largas=False` (el pedido de un PERMISO): no se ocultan las cadenas largas genéricas, sólo lo que el puente
+        conoce y lo que tiene forma de credencial. Lo que la persona aprueba tiene que ser lo que corre: un comando con
+        una carga en hexadecimal o base64 se enseña tal cual, no como «‹oculto›»."""
         if not texto:
             return texto
         with self._cerrojo:
@@ -71,4 +74,4 @@ class Ocultador:
         for v in exactos:
             if v in texto:
                 texto = texto.replace(v, OCULTO)
-        return _PATRONES.sub(_reemplazo, texto)
+        return _PATRONES.sub(lambda m: _reemplazo(m, largas), texto)

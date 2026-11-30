@@ -402,7 +402,7 @@ class _Manejador(BaseHTTPRequestHandler):
                                 "vence_at": "2026-11-30T12:15:00Z"})
 
 
-CAMPOS_PEDIDOS = {"version", "asistentes", "carpeta", "llaves_api", "corriendo", "esperando", "saliendo"}
+CAMPOS_PEDIDOS = {"version", "asistentes", "carpeta", "comandos", "llaves_api", "corriendo", "esperando", "saliendo"}
 CAMPOS_EVENTO = {
     "inicio": {"tipo", "asistente", "version", "modelo", "sigue"},
     "texto": {"tipo", "texto"},

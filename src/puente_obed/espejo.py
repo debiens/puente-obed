@@ -657,6 +657,7 @@ class Espejo:
             corriendo = [t.id for t in vivos][:MAX_ACEPTADOS]
             esperando = list(self.permisos)[:MAX_ESPERANDO]
         return {"version": VERSION, "asistentes": [a for a in ASISTENTES if self.buscar(a) and (self.comandos or a != "codex")],
+                "comandos": self.comandos,
                 "carpeta": self._hay_carpeta(), "llaves_api": self._llaves_api(), "corriendo": corriendo,
                 "esperando": esperando, "saliendo": saliendo}
 
@@ -838,7 +839,7 @@ class Espejo:
         descripcion = tr.describir(nombre, entrada, t.carpeta)
         cuerpo = {"turno": t.id, "herramienta": tr.recortar(self.oc(tr.limpiar(nombre)), 100),
                   "descripcion": tr.recortar(self.oc(tr.limpiar(descripcion)), 300),
-                  "detalle": tr.recortar(self.oc(tr.limpiar(detalle)), TOPE_DETALLE_PERMISO),
+                  "detalle": tr.recortar(self.oc(tr.limpiar(detalle), largas=False), TOPE_DETALLE_PERMISO),
                   "motivo": tr.recortar(self.oc(tr.limpiar(motivo)), 1_000) if motivo else None,
                   "huella": tr.huella(nombre, entrada)}
         with self.cerrojo:  # el lugar se aparta ANTES de preguntar: `esperando` nunca pasa de 20

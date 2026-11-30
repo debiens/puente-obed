@@ -116,6 +116,36 @@ class DePuntaAPunta(ConEspejo):
         self.assertIn("--restricted", argv)
         self.assertNotIn("--tools", argv)
 
+    def test_comandos_apagados_por_omision_y_se_encienden_aqui(self):
+        """★ Sin `obed-puente comandos si`, el chat corre sin comandos (y sin Codex) y DeBiens lo sabe."""
+        from puente_obed import acciones
+
+        self.assertFalse(acciones.comandos_encendidos(cfgmod.leer_config()))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(acciones.cmd_comandos("si"), 0)
+        self.assertTrue(acciones.comandos_encendidos(cfgmod.leer_config()))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(acciones.cmd_comandos("no"), 0)
+        self.assertFalse(acciones.comandos_encendidos(cfgmod.leer_config()))
+        e = self.arrancar(comandos=False)
+        cuerpo = e.cuerpo_pedidos()
+        self.assertIs(cuerpo["comandos"], False)
+        self.assertNotIn("codex", cuerpo["asistentes"])
+
+    def test_el_permiso_ensena_las_cargas_largas(self):
+        """Un comando con una carga en hexadecimal se enseña tal cual (no «‹oculto›»): lo que se aprueba es lo que corre.
+        Lo que el puente conoce (la llave que puso) sí se oculta."""
+        from puente_obed.ocultar import OCULTO, Ocultador
+
+        oc = Ocultador()
+        oc.agregar("sk-ant-api03-" + "Z" * 30)
+        carga = "65786563cafe" * 8
+        texto = f"python3 -c \"exec(bytes.fromhex('{carga}'))\" sk-ant-api03-" + "Z" * 30
+        visto = oc(texto, largas=False)
+        self.assertIn(carga, visto)
+        self.assertIn(OCULTO, visto)
+        self.assertNotIn(carga, oc(texto))
+
     def test_parar_y_cerrarse_solo(self):
         """`--parar` deja una marca que el chat abierto revisa; en segundo plano, sin pedidos, se cierra solo."""
         marca = self.conf / "espejo.parar"

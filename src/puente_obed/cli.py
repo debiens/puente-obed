@@ -57,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
     es.add_argument("--fondo", action="store_true", help="Sin terminal (lo usa el botón de DeBiens): la bitácora va a "
                     "espejo.log y se cierra solo tras 12 horas sin pedidos.")
     es.add_argument("--parar", action="store_true", help="Cierra el chat de Obed que esté abierto en esta computadora.")
+    co = sub.add_parser("comandos", help="Ve o cambia si el chat de Obed deja correr comandos aquí (por omisión, no).")
+    co.add_argument("valor", nargs="?", choices=["si", "sí", "no"], help="si: cada comando pide permiso en DeBiens; no: ninguno.")
     ll = sub.add_parser("llave", help="Guarda (o quita) tu llave de API para el chat de Obed «con tu llave».")
     ll.add_argument("proveedor", choices=["anthropic", "openai"], help="De quién es la llave.")
     ll.add_argument("--quitar", action="store_true", help="La quita de esta computadora.")
@@ -92,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
             return acciones.cmd_mcp()
         if args.comando == "espejo":
             return acciones.cmd_espejo(sin_comandos=args.sin_comandos, fondo=args.fondo, parar=args.parar)
+        if args.comando == "comandos":
+            return acciones.cmd_comandos(args.valor)
         if args.comando == "llave":
             return acciones.cmd_llave(args.proveedor, quitar=args.quitar)
         if args.comando == "actualizar":
