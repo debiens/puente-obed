@@ -219,10 +219,16 @@ editor, por ejemplo VS Code en `.vscode/`), va igual a cuarentena. Se recorre si
 camino se cambia por un enlace, el puente no lo sigue, no trae nada de fuera y te avisa.
 
 Con git: los ganchos de ejemplo (`.git/hooks/*.sample`, que git nunca corre) no cuentan, y un `.git/config` que sólo
-cambió en **remotos, ramas o datos de usuario** (lo que hacen `git remote add` o `git push -u`) **se queda** en su
-lugar, para no dejar el repositorio sin remotos. Si cambió en cualquier otra cosa (`core.hooksPath`, `core.fsmonitor`,
-`core.sshCommand`, alias, filtros, `include`…), o en algo que el puente no entiende, va a cuarentena: devuélvelo a mano
-si era tuyo. Lo de `.vscode/` siempre va a cuarentena (sus tareas y ajustes pueden correr cosas al abrir la carpeta).
+cambió en **remotos de red, ramas o datos de usuario** (lo que hacen `git remote add` o `git push -u`) **se queda** en
+su lugar, para no dejar el repositorio sin remotos. «De red» quiere decir que la dirección de cada remoto (`url` y
+`pushurl`) es `https://`, `http://`, `ssh://`, `git://` o `usuario@servidor:ruta`; una **ruta de tu computadora**
+(`./algo`, `../r`, `C:/r`, `file://…`) **no**: ahí `git push` correría los ganchos de ese otro repositorio, fuera de
+toda caja. Y una rama sólo puede apuntar (`remote`, `pushremote`) a un remoto definido en ese mismo archivo, nunca a
+«.» ni a una ruta. Si cambió en cualquier otra cosa (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
+`core.pager`, `core.editor`, los `uploadpack`/`receivepack`/`proxy` de un remoto, `http.*`, `credential.*`,
+`url.*.insteadOf`, alias, filtros, `include`…), o en algo que el puente no entiende, va a cuarentena: devuélvelo a mano
+si era tuyo. Se quede o no, la nota de DeBiens (y la terminal) dice **qué remotos cambiaron**, antes → después. Lo de
+`.vscode/` siempre va a cuarentena (sus tareas y ajustes pueden correr cosas al abrir la carpeta).
 
 Si la carpeta de trabajo **no se puede revisar entera** (más de 100,000 archivos y carpetas, más de 24 niveles, o una
 carpeta que no se deja leer), o algo no se pudo poner en cuarentena, **el chat no corre pedidos** hasta que lo
@@ -273,7 +279,10 @@ Esas configuraciones las podría plantar un asistente, así que el puente las le
 (tampoco una carpeta `.codex` que sea un enlace), sin quedarse esperando si en su lugar hay algo que no es un archivo
 normal (una tubería) y sólo hasta 256 KB. Si tu `config.toml` es un enlace (por ejemplo, porque lo manejas con un
 programa de *dotfiles*), no es un archivo normal o pasa de 256 KB, Codex no se ofrece en el chat. Lo mismo vale para
-lo que el puente lee de sus propios archivos y de las sesiones de tus asistentes: nada de eso lo puede colgar.
+lo que el puente lee de sus propios archivos y de las sesiones de tus asistentes: nada de eso lo puede colgar. Si la
+sesión de tu asistente (`auth.json` de Codex o `.credentials.json` de Claude Code) es un enlace (stow, chezmoi), el
+puente lo sigue una sola vez y sólo si el destino está dentro de tu carpeta personal y no es otro enlace; si no, no la
+lee (y entonces no puede ocultar sus tokens por su valor exacto, sólo por su forma).
 
 **Si se va el internet.** El puente vuelve a intentar solo (cada vez espera más, hasta un minuto). Si pasan cinco
 minutos sin poder mandarle a DeBiens lo que hace tu asistente, lo detiene: no tiene caso que trabaje si no lo puedes
