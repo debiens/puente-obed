@@ -5,7 +5,9 @@ El candado está aquí y no en las reglas del asistente (las reglas ayudan; esto
   · Las rutas son RELATIVAS a la carpeta. Se rechazan: absolutas, «..», componentes ocultos (que empiezan con punto:
     .git, .claude, .env…), nombres reservados de Windows (CON, NUL, COM1…), dos puntos (flujos alternos de NTFS),
     nombres cortos «~1», espacios o puntos al final (Windows los quita y dos nombres serían el mismo), caracteres de
-    control e invisibles, y los archivos de reglas de los asistentes (CLAUDE.md, AGENTS.md, GEMINI.md).
+    control e invisibles, y la CONFIGURACIÓN e INSTRUCCIONES de cualquier asistente (`CONFIG_DE_ASISTENTES`, en
+    cualquier nivel: un `opencode.json` o un `.mcp.json` escrito por aquí haría que otro asistente arrancara un
+    programa solo; un `AGENTS.override.md` apagaría las reglas).
   · Sólo una LISTA CERRADA de tipos de documento (pdf, docx, xlsx, pptx, csv, tsv, txt, md, json, png, jpg, jpeg,
     webp): nada ejecutable, ni html, ni svg.
   · En macOS y Linux se camina componente por componente con descriptores (`dir_fd`) y `O_NOFOLLOW`: un enlace
@@ -13,8 +15,10 @@ El candado está aquí y no en las reglas del asistente (las reglas ayudan; esto
     escritura) no saca a nadie. En Windows, ningún componente puede ser un enlace ni un punto de reanálisis, y la
     ruta real tiene que quedar dentro.
   · Leer: sólo archivos normales y con un solo nombre (un vínculo duro a un archivo de fuera no se lee).
-  · Guardar: nunca pisa («nombre (2).ext») salvo que se pida en esa misma llamada; la escritura es atómica (un
-    temporal que se pone en su lugar de un golpe). No hay borrar.
+  · Guardar: nunca pisa («nombre (2).ext») salvo que se pida en esa misma llamada, y entonces la versión de antes
+    se guarda en `.puente-obed-anteriores/` dentro de la carpeta (con tope: se van las más viejas de ahí, nunca un
+    archivo vivo). La escritura es atómica. No hay borrar.
+  · La carpeta elegida se vuelve a comprobar al arrancar: si alguien la cambió por un enlace, no se trabaja.
 """
 
 from __future__ import annotations
@@ -51,7 +55,29 @@ TOPE_BINARIO = 10_000_000
 TOPE_GUARDAR = 50_000_000
 MAX_COMPONENTES = 12
 
-PROTEGIDOS = {"claude.md", "claude.local.md", "agents.md", "gemini.md"}
+# ★ LA LISTA ÚNICA de configuración e instrucciones de asistentes que las herramientas NO leen ni escriben, en ningún
+#   nivel de la carpeta, sin distinguir mayúsculas. Además, cualquier .json/.jsonc/.toml con «mcp» en el nombre. Lo que
+#   empieza con punto ya se niega aparte (.mcp.json, .cursorrules, .claude/, .codex/…), y aun así se nombra aquí.
+CONFIG_DE_ASISTENTES = frozenset({
+    "claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md",
+    "opencode.json", "opencode.jsonc", "crush.json", ".mcp.json", "mcp.json",
+    "settings.json", "settings.local.json", "config.toml", "claude_desktop_config.json",
+    ".cursorrules", ".windsurfrules",
+})
+
+
+def es_config_de_asistente(nombre: str) -> bool:
+    n = unicodedata.normalize("NFC", nombre).casefold()
+    if n in CONFIG_DE_ASISTENTES:
+        return True
+    return "mcp" in n and n.rsplit(".", 1)[-1] in ("json", "jsonc", "toml") and "." in n
+
+
+PAPELERA = ".puente-obed-anteriores"
+TOPE_PAPELERA_ARCHIVOS = 200
+TOPE_PAPELERA_BYTES = 500_000_000
+CARPETA_CAMBIO = ("La carpeta de trabajo cambió desde que la elegiste (ahora es un enlace o apunta a otro sitio). Por "
+                  "seguridad, las herramientas de carpeta no trabajan. Vuelve a elegirla con «obed-puente carpeta».")
 _PROHIBIDOS = set('<>:"|?*')
 _RESERVADOS = {"con", "prn", "aux", "nul", "conin$", "conout$", "clock$"} | {
     f"{x}{n}" for x in ("com", "lpt") for n in list("0123456789") + ["¹", "²", "³"]}
@@ -106,6 +132,28 @@ def validar_raiz(ruta: str | os.PathLike, *, casa: str | None = None, config: st
     return Path(real)
 
 
+def comprobar_raiz_guardada(ruta: str | None) -> Path:
+    """La carpeta guardada, tal cual, si sigue siendo la misma: ruta absoluta, sin ningún componente que sea un enlace
+    o un punto de reanálisis, y su ruta real igual a la guardada. Si no, `ErrorCarpeta(CARPETA_CAMBIO)`."""
+    if not ruta or not os.path.isabs(ruta):
+        raise ErrorCarpeta("No hay carpeta de trabajo elegida: «obed-puente carpeta».")
+    guardada = os.path.normpath(ruta)
+    if os.path.normcase(os.path.realpath(guardada)) != os.path.normcase(guardada):
+        raise ErrorCarpeta(CARPETA_CAMBIO)
+    actual = Path(guardada).anchor
+    for p in Path(guardada).parts[1:]:
+        actual = os.path.join(actual, p)
+        try:
+            st = os.lstat(actual)
+        except FileNotFoundError:
+            break  # lo que falta se crea al guardar (y se vuelve a comprobar al abrir)
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE or not stat.S_ISDIR(st.st_mode):
+            raise ErrorCarpeta(CARPETA_CAMBIO)
+    if os.path.normcase(str(validar_raiz(guardada))) != os.path.normcase(guardada):
+        raise ErrorCarpeta(CARPETA_CAMBIO)
+    return Path(guardada)
+
+
 # ── Las rutas que pide el asistente ───────────────────────────────────────────
 
 def _componente(p: str) -> None:
@@ -121,8 +169,8 @@ def _componente(p: str) -> None:
         raise ErrorCarpeta(f"«{p}» es un nombre reservado de Windows.")
     if re.search(r"~\d", p):
         raise ErrorCarpeta(f"«{p}»: los nombres con «~» y un número no se admiten.")
-    if p.casefold() in PROTEGIDOS:
-        raise ErrorCarpeta(f"«{p}» guarda las reglas del asistente y no se toca desde aquí.")
+    if es_config_de_asistente(p):
+        raise ErrorCarpeta(f"«{p}» es configuración o instrucciones de un asistente y no se toca desde aquí.")
 
 
 def partes(rel: object) -> list[str]:
@@ -174,11 +222,48 @@ def _limpio(nombre: str) -> str:
     return "".join("?" if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in nombre)[:200]
 
 
+# ── La papelera de versiones anteriores ──────────────────────────────────────
+
+NO_ANTERIOR = "No pude guardar la versión anterior en .puente-obed-anteriores; no se reemplazó nada."
+
+
+def nombre_anterior(ps: list[str]) -> str:
+    """`<ruta-aplanada>.<fecha>`: «reportes__octubre.pdf.20261130-101500-123456-a1b2c3» (cabe en 255 bytes)."""
+    sello = datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-" + secrets.token_hex(3)
+    plano = "__".join(ps).encode("utf-8")[: 250 - len(sello)].decode("utf-8", "ignore")
+    return f"{plano}.{sello}"
+
+
+def podar(entradas: list[tuple[str, int]], conservar: str) -> list[str]:
+    """Qué borrar de la papelera (lo más viejo primero) para quedar en el tope. Nunca `conservar` (la que se acaba de
+    guardar), y nunca nada fuera de la papelera: sólo recibe sus entradas."""
+    n, total = len(entradas), sum(t for _, t in entradas)
+    borrar = []
+    for nombre, tam in sorted(entradas, key=lambda e: e[0].rsplit(".", 1)[-1]):
+        if n <= TOPE_PAPELERA_ARCHIVOS and total <= TOPE_PAPELERA_BYTES:
+            break
+        if nombre == conservar:
+            continue
+        borrar.append(nombre)
+        n, total = n - 1, total - tam
+    return borrar
+
+
+def _modulo_windows():  # pragma: no cover
+    from puente_obed import windows
+
+    return windows
+
+
 # ── La carpeta, por dentro ───────────────────────────────────────────────────
 
 class Carpeta:
-    def __init__(self, raiz: str | os.PathLike) -> None:
-        self.raiz = Path(os.path.realpath(raiz))
+    """`raiz` tiene que venir comprobada (`validar_raiz` al elegirla, `comprobar_raiz_guardada` al arrancar). `win`: el
+    módulo de Windows (en las pruebas, uno falso que hace lo mismo con funciones de aquí)."""
+
+    def __init__(self, raiz: str | os.PathLike, *, win=None) -> None:
+        self.raiz = Path(os.path.normpath(str(raiz)))
+        self._win = win if win is not None else (_modulo_windows() if ES_WINDOWS else None)
 
     # · listar ·
     def listar(self, sub: str = "", profundidad: int = 2, tope: int = 500) -> list[dict]:
@@ -187,15 +272,21 @@ class Carpeta:
         dirs = partes(sub) if sub not in ("", ".", "/") else []
         out: list[dict] = []
         prefijo = "/".join(dirs) + "/" if dirs else ""
-        if ES_WINDOWS:  # pragma: no cover
-            self._listar_win(self._dir_win(dirs, crear=False), prefijo, 1, profundidad, tope, out)
-        else:
-            fd = self._caminar(dirs, crear=False)
-            try:
-                self._listar_posix(fd, prefijo, 1, profundidad, tope, out)
-            finally:
-                os.close(fd)
+        if self._win:
+            with self._camino(dirs, crear=False) as cam:
+                self._listar_ruta(Path(cam.ruta), prefijo, 1, profundidad, tope, out)
+            return out
+        fd = self._caminar(dirs, crear=False)
+        try:
+            self._listar_posix(fd, prefijo, 1, profundidad, tope, out)
+        finally:
+            os.close(fd)
         return out
+
+    @staticmethod
+    def _fila(rel: str, st: os.stat_result) -> dict:
+        return {"ruta": rel, "tipo": "archivo", "bytes": st.st_size,
+                "modificado": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")}
 
     def _listar_posix(self, fd: int, prefijo: str, nivel: int, prof: int, tope: int, out: list) -> None:
         with os.scandir(fd) as it:
@@ -220,11 +311,9 @@ class Carpeta:
                     finally:
                         os.close(sfd)
             elif e.is_file(follow_symlinks=False):
-                st = e.stat(follow_symlinks=False)
-                out.append({"ruta": rel, "tipo": "archivo", "bytes": st.st_size,
-                            "modificado": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")})
+                out.append(self._fila(rel, e.stat(follow_symlinks=False)))
 
-    def _listar_win(self, ruta: Path, prefijo: str, nivel: int, prof: int, tope: int, out: list) -> None:  # pragma: no cover
+    def _listar_ruta(self, ruta: Path, prefijo: str, nivel: int, prof: int, tope: int, out: list) -> None:
         with os.scandir(ruta) as it:
             entradas = sorted(it, key=lambda e: e.name.casefold())
         for e in entradas:
@@ -239,21 +328,17 @@ class Carpeta:
             elif e.is_dir(follow_symlinks=False):
                 out.append({"ruta": rel + "/", "tipo": "carpeta"})
                 if nivel < prof:
-                    self._listar_win(ruta / e.name, rel + "/", nivel + 1, prof, tope, out)
+                    self._listar_ruta(ruta / e.name, rel + "/", nivel + 1, prof, tope, out)
             elif e.is_file(follow_symlinks=False):
-                out.append({"ruta": rel, "tipo": "archivo", "bytes": st.st_size,
-                            "modificado": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")})
+                out.append(self._fila(rel, st))
 
     # · leer ·
     def leer(self, rel: str) -> tuple[bytes, str, str, str]:
         """(datos, ruta relativa, MIME, clase)."""
         ps = partes(rel)
-        ext, mime, clase = tipo_de(ps[-1])
+        _, mime, clase = tipo_de(ps[-1])
         tope = TOPE_TEXTO if clase == "texto" else TOPE_BINARIO
-        if ES_WINDOWS:  # pragma: no cover
-            datos = self._leer_win(ps, tope)
-        else:
-            datos = self._leer_posix(ps, tope)
+        datos = self._leer_win(ps, tope) if self._win else self._leer_posix(ps, tope)
         return datos, "/".join(ps), mime, clase
 
     def _revisar_archivo(self, st: os.stat_result, tope: int, nombre: str) -> None:
@@ -291,32 +376,31 @@ class Carpeta:
         finally:
             os.close(fd)
 
-    def _leer_win(self, ps: list[str], tope: int) -> bytes:  # pragma: no cover
-        destino = self._dir_win(ps[:-1], crear=False) / ps[-1]
-        try:
-            st = os.lstat(destino)
-        except FileNotFoundError:
-            raise ErrorCarpeta(f"No existe «{'/'.join(ps)}» en la carpeta de trabajo.") from None
-        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
-            raise ErrorCarpeta(f"«{'/'.join(ps)}» es un enlace; no se sigue.")
-        with open(destino, "rb") as f:
-            self._revisar_archivo(os.fstat(f.fileno()), tope, ps[-1])
-            datos = f.read(tope + 1)
-        if len(datos) > tope:
-            raise ErrorCarpeta(f"«{ps[-1]}» es demasiado grande para leerlo.")
+    def _leer_win(self, ps: list[str], tope: int) -> bytes:
+        with self._camino(ps[:-1], crear=False) as cam:
+            try:
+                datos, _, links = self._win.leer(cam, ps[-1], tope)
+            except self._win.FueraDeLaRaiz:
+                raise ErrorCarpeta(f"«{'/'.join(ps)}» es un enlace o sale de la carpeta; no se sigue.") from None
+            except ValueError:
+                raise ErrorCarpeta(f"«{ps[-1]}» es demasiado grande para leerlo.") from None
+            except OSError as e:
+                if isinstance(e, FileNotFoundError) or e.errno in (2, 3):
+                    raise ErrorCarpeta(f"No existe «{'/'.join(ps)}» en la carpeta de trabajo.") from None
+                raise
+        if links > 1:
+            raise ErrorCarpeta(f"«{ps[-1]}» tiene otros nombres en el disco (un vínculo duro); no se lee desde aquí.")
         return datos
 
     # · guardar ·
     def guardar(self, rel: str, datos: bytes, *, reemplazar: bool = False) -> str:
-        """Guarda y devuelve la ruta relativa con la que quedó (otra si ya existía y no se pidió reemplazar)."""
+        """Guarda y devuelve la ruta relativa con la que quedó (otra si ya existía y no se pidió reemplazar). Con
+        `reemplazar`, lo de antes queda en `.puente-obed-anteriores/`."""
         ps = partes(rel)
         tipo_de(ps[-1])
         if len(datos) > TOPE_GUARDAR:
             raise ErrorCarpeta(f"El archivo pesa más de {TOPE_GUARDAR // 1_000_000} MB.")
-        if ES_WINDOWS:  # pragma: no cover
-            final = self._guardar_win(ps, datos, reemplazar)
-        else:
-            final = self._guardar_posix(ps, datos, reemplazar)
+        final = self._guardar_win(ps, datos, reemplazar) if self._win else self._guardar_posix(ps, datos, reemplazar)
         return "/".join(ps[:-1] + [final])
 
     def _guardar_posix(self, ps: list[str], datos: bytes, reemplazar: bool) -> str:
@@ -328,18 +412,19 @@ class Carpeta:
             try:
                 vista = memoryview(datos)
                 while vista:
-                    n = os.write(fd, vista)
-                    vista = vista[n:]
+                    vista = vista[os.write(fd, vista):]
                 os.fsync(fd)
             finally:
                 os.close(fd)
             if reemplazar:
                 try:
                     st = os.stat(ps[-1], dir_fd=fd_dir, follow_symlinks=False)
+                except FileNotFoundError:
+                    st = None
+                if st is not None:
                     if stat.S_ISDIR(st.st_mode):
                         raise ErrorCarpeta(f"«{ps[-1]}» es una carpeta.")
-                except FileNotFoundError:
-                    pass
+                    self._apartar_posix(fd_dir, ps)
                 # rename sustituye la ENTRADA (si era un enlace, se va el enlace; nunca escribe a través de él)
                 os.replace(tmp, ps[-1], src_dir_fd=fd_dir, dst_dir_fd=fd_dir)
                 return ps[-1]
@@ -361,6 +446,47 @@ class Carpeta:
                 pass
             os.close(fd_dir)
 
+    def _apartar_posix(self, fd_dir: int, ps: list[str]) -> None:
+        """Lo que se va a reemplazar se queda en la papelera: un vínculo duro si se puede (así el reemplazo sigue
+        siendo atómico); si no, se mueve. Si no se puede guardar, no se reemplaza."""
+        fd_raiz = self._abrir_raiz(crear=False)
+        try:
+            try:
+                os.mkdir(PAPELERA, 0o700, dir_fd=fd_raiz)
+            except FileExistsError:
+                pass
+            try:
+                fd_pap = os.open(PAPELERA, _DIR, dir_fd=fd_raiz)
+            except OSError:
+                raise ErrorCarpeta(NO_ANTERIOR) from None
+        finally:
+            os.close(fd_raiz)
+        try:
+            dest = nombre_anterior(ps)
+            try:
+                os.link(ps[-1], dest, src_dir_fd=fd_dir, dst_dir_fd=fd_pap, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                try:
+                    os.rename(ps[-1], dest, src_dir_fd=fd_dir, dst_dir_fd=fd_pap)
+                except OSError:
+                    raise ErrorCarpeta(NO_ANTERIOR) from None
+            entradas = []
+            with os.scandir(fd_pap) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        entradas.append((e.name, st.st_size))
+            for nombre in podar(entradas, dest):
+                try:
+                    os.unlink(nombre, dir_fd=fd_pap)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd_pap)
+
     @staticmethod
     def _crear_exclusivo(fd_dir: int, nombre: str, datos: bytes) -> bool:
         try:
@@ -377,44 +503,101 @@ class Carpeta:
             os.close(fd)
         return True
 
-    def _guardar_win(self, ps: list[str], datos: bytes, reemplazar: bool) -> str:  # pragma: no cover
-        carpeta = self._dir_win(ps[:-1], crear=True)
-        tmp = carpeta / f".puente-obed-{secrets.token_hex(8)}.tmp"
-        try:
-            with open(tmp, "xb") as f:
-                f.write(datos)
-                f.flush()
-                os.fsync(f.fileno())
-            if reemplazar:
-                destino = carpeta / ps[-1]
-                if destino.is_dir():
-                    raise ErrorCarpeta(f"«{ps[-1]}» es una carpeta.")
-                os.replace(tmp, destino)
-                return ps[-1]
-            for cand in _candidatos(ps[-1]):
-                try:
-                    os.rename(tmp, carpeta / cand)  # en Windows, rename NO pisa: falla si ya existe
-                    return cand
-                except FileExistsError:
-                    continue
-            raise ErrorCarpeta("Ya hay demasiados archivos con ese nombre; elige otro.")
-        finally:
+    def _guardar_win(self, ps: list[str], datos: bytes, reemplazar: bool) -> str:
+        w = self._win
+        if not self.raiz.exists():
+            os.makedirs(self.raiz, exist_ok=True)
+        with self._camino(ps[:-1], crear=True) as cam:
             try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
+                tmp = w.escribir_temporal(cam, datos)
+            except w.FueraDeLaRaiz:
+                raise ErrorCarpeta("Esa ruta sale de la carpeta de trabajo; no se escribió nada.") from None
+            try:
+                final = None
+                if reemplazar:
+                    if self._revisar_win(cam, ps[-1]):
+                        self._apartar_win(cam, ps)
+                    w.mover(tmp, os.path.join(cam.ruta, ps[-1]), reemplazar=True)
+                    final = ps[-1]
+                else:
+                    for cand in _candidatos(ps[-1]):
+                        if self._revisar_win(cam, cand):
+                            continue
+                        if w.mover(tmp, os.path.join(cam.ruta, cand), reemplazar=False):
+                            final = cand
+                            break
+                if final is None:
+                    raise ErrorCarpeta("Ya hay demasiados archivos con ese nombre; elige otro.")
+                w.marcar_de_internet(os.path.join(cam.ruta, final))
+                return final
+            finally:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+
+    def _revisar_win(self, cam, nombre: str) -> bool:
+        try:
+            return self._win.revisar_destino(cam, nombre)
+        except self._win.FueraDeLaRaiz:
+            raise ErrorCarpeta(f"«{nombre}» es un enlace o una carpeta; no se toca.") from None
+
+    def _apartar_win(self, cam, ps: list[str]) -> None:
+        w = self._win
+        try:
+            with self._camino([PAPELERA], crear=True) as pap:
+                w.ocultar(pap.ruta)
+                dest = nombre_anterior(ps)
+                if not w.mover(os.path.join(cam.ruta, ps[-1]), os.path.join(pap.ruta, dest), reemplazar=False):
+                    raise ErrorCarpeta(NO_ANTERIOR)
+                entradas = []
+                with os.scandir(pap.ruta) as it:
+                    for e in it:
+                        st = e.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & _REPARSE:
+                            entradas.append((e.name, st.st_size))
+                for nombre in podar(entradas, dest):
+                    try:
+                        os.unlink(os.path.join(pap.ruta, nombre))
+                    except OSError:
+                        pass
+        except ErrorCarpeta:
+            raise
+        except OSError:
+            raise ErrorCarpeta(NO_ANTERIOR) from None
 
     # · caminar sin seguir enlaces ·
-    def _caminar(self, dirs: list[str], *, crear: bool) -> int:
+    def _abrir_raiz(self, *, crear: bool) -> int:
+        """POSIX: abre la raíz componente por componente DESDE «/» sin seguir enlaces. Si alguien la cambió por un
+        enlace (o cambió una carpeta de más arriba) después de elegirla, se niega."""
+        fd = os.open("/", _DIR)
         try:
-            fd = os.open(self.raiz, _DIR)
-        except FileNotFoundError:
-            if not crear:
-                raise ErrorCarpeta("La carpeta de trabajo no existe. Elígela otra vez: «obed-puente carpeta».") from None
-            os.makedirs(self.raiz, exist_ok=True)
-            fd = os.open(self.raiz, _DIR)
-        except OSError:
-            raise ErrorCarpeta("La carpeta de trabajo no se puede abrir (¿se cambió por un enlace?).") from None
+            for p in self.raiz.parts[1:]:
+                try:
+                    nfd = os.open(p, _DIR, dir_fd=fd)
+                except FileNotFoundError:
+                    if not crear:
+                        raise ErrorCarpeta("La carpeta de trabajo no existe. Elígela otra vez: «obed-puente "
+                                           "carpeta».") from None
+                    try:
+                        os.mkdir(p, 0o755, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    try:
+                        nfd = os.open(p, _DIR, dir_fd=fd)
+                    except OSError:
+                        raise ErrorCarpeta(CARPETA_CAMBIO) from None
+                except OSError:
+                    raise ErrorCarpeta(CARPETA_CAMBIO) from None
+                os.close(fd)
+                fd = nfd
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _caminar(self, dirs: list[str], *, crear: bool) -> int:
+        fd = self._abrir_raiz(crear=crear)
         try:
             for p in dirs:
                 try:
@@ -439,24 +622,25 @@ class Carpeta:
             os.close(fd)
             raise
 
-    def _dir_win(self, dirs: list[str], *, crear: bool) -> Path:  # pragma: no cover
-        actual = self.raiz
-        if not actual.exists():
-            if not crear:
-                raise ErrorCarpeta("La carpeta de trabajo no existe. Elígela otra vez: «obed-puente carpeta».")
-            actual.mkdir(parents=True, exist_ok=True)
-        for p in [None] + dirs:
-            if p is not None:
-                actual = actual / p
-            try:
-                st = os.lstat(actual)
-            except FileNotFoundError:
-                if not crear:
-                    raise ErrorCarpeta(f"No existe la subcarpeta «{p}».") from None
-                os.mkdir(actual)
-                st = os.lstat(actual)
-            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE or not stat.S_ISDIR(st.st_mode):
-                raise ErrorCarpeta(f"«{p or actual.name}» es un enlace o no es una carpeta; no se sigue.")
-        if not _dentro(os.path.realpath(actual), str(self.raiz)):
-            raise ErrorCarpeta("Esa ruta sale de la carpeta de trabajo.")
-        return actual
+    def _camino(self, dirs: list[str], *, crear: bool) -> "_Camino":
+        return _Camino(self._win, str(self.raiz), dirs, crear)
+
+
+class _Camino:
+    """Windows: las carpetas del camino abiertas y comprobadas (ver windows.py), con los errores en español."""
+
+    def __init__(self, w, raiz: str, dirs: list[str], crear: bool) -> None:
+        self.w, self.c = w, w.Camino(raiz, dirs, crear=crear)
+
+    def __enter__(self):
+        try:
+            return self.c.__enter__()
+        except self.w.FueraDeLaRaiz:
+            raise ErrorCarpeta("Esa ruta es un enlace o sale de la carpeta de trabajo; no se sigue.") from None
+        except OSError as e:
+            if isinstance(e, FileNotFoundError) or e.errno in (2, 3):
+                raise ErrorCarpeta("No existe esa carpeta dentro de la carpeta de trabajo.") from None
+            raise
+
+    def __exit__(self, *exc) -> None:
+        self.c.__exit__(*exc)

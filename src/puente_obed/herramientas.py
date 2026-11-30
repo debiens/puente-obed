@@ -35,7 +35,8 @@ DEFINICIONES = [
         "name": "carpeta_guardar",
         "description": ("Guarda un documento en la carpeta de trabajo (crea las subcarpetas). Tipos: " + _TIPOS_TEXTO +
                         ". Texto en «contenido» o binario en «contenido_base64». No pisa un archivo que ya existe (lo "
-                        "guarda como «nombre (2)») salvo que se pida «reemplazar». Tope 50 MB."),
+                        "guarda como «nombre (2)») salvo que se pida «reemplazar»; entonces la versión de antes queda "
+                        "en la carpeta oculta .puente-obed-anteriores. Tope 50 MB."),
         "inputSchema": {"type": "object", "properties": {
             "ruta": {"type": "string", "description": "Relativa a la carpeta de trabajo, con extensión."},
             "contenido": {"type": "string", "description": "El texto (UTF-8). Para md, csv, txt, json, tsv."},
@@ -43,18 +44,19 @@ DEFINICIONES = [
             "reemplazar": {"type": "boolean", "default": False,
                            "description": "Sólo si la persona pidió sustituir el archivo que ya existe."},
         }, "required": ["ruta"], "additionalProperties": False},
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
     },
     {
         "name": "descargar_documento",
-        "description": ("Baja a la carpeta de trabajo un documento que generó DeBiens (sólo de las direcciones de "
-                        "DeBiens; nunca de otro sitio). No pisa salvo «reemplazar»."),
+        "description": ("Baja a la carpeta de trabajo un documento que generó DeBiens (sólo de las direcciones que "
+                        "publica DeBiens para sus documentos; nunca de otro sitio). Lo bajado no es de confianza: no se "
+                        "abre solo. No pisa salvo «reemplazar»."),
         "inputSchema": {"type": "object", "properties": {
             "url": {"type": "string", "description": "La dirección del documento que dio DeBiens."},
             "ruta": {"type": "string", "description": "Con qué nombre guardarlo (relativo a la carpeta); opcional."},
             "reemplazar": {"type": "boolean", "default": False},
         }, "required": ["url"], "additionalProperties": False},
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
     },
 ]
 NOMBRES = {d["name"] for d in DEFINICIONES}
@@ -77,19 +79,22 @@ def _decodificar(datos: bytes) -> str:
 
 
 class Herramientas:
-    """`carpeta`: la carpeta de trabajo (None si no se ha elegido). `permitidos`: función que da los orígenes de
-    descarga (se pide al servidor la primera vez)."""
+    """`carpeta`: la carpeta de trabajo (None si no se ha elegido o si no se acepta; `motivo` dice por qué).
+    `permitidos`: función que da los prefijos de descarga (se piden al servidor la primera vez)."""
 
-    def __init__(self, carpeta: Carpeta | None, permitidos) -> None:
+    SIN_CARPETA = ("No hay carpeta de trabajo elegida. La persona la elige con «obed-puente carpeta» (o volviendo a "
+                   "correr el instalador).")
+
+    def __init__(self, carpeta: Carpeta | None, permitidos, motivo: str | None = None) -> None:
         self.carpeta = carpeta
         self._permitidos = permitidos
+        self.motivo = motivo
 
     def correr(self, nombre: str, args: object) -> dict:
         if not isinstance(args, dict):
             return _texto("Los argumentos tienen que ser un objeto.", True)
         if self.carpeta is None:
-            return _texto("No hay carpeta de trabajo elegida. La persona la elige con «obed-puente carpeta» "
-                          "(o volviendo a correr el instalador).", True)
+            return _texto(self.motivo or self.SIN_CARPETA, True)
         try:
             if nombre == "carpeta_listar":
                 return self._listar(args)

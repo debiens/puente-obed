@@ -87,8 +87,10 @@ class Guardar(Base):
         self.assertEqual((self.raiz / "reportes" / "a.md").read_bytes(), b"uno")
         self.assertEqual(self.c.guardar("reportes/a.md", b"cuatro", reemplazar=True), "reportes/a.md")
         self.assertEqual((self.raiz / "reportes" / "a.md").read_bytes(), b"cuatro")
-        # Ni un temporal se queda.
-        self.assertFalse([p for p in self.raiz.rglob(".puente-obed-*")])
+        # Ni un temporal se queda (la versión de antes, sí: en la papelera).
+        self.assertFalse([p for p in self.raiz.rglob(".puente-obed-*.tmp")])
+        anteriores = list((self.raiz / cmod.PAPELERA).iterdir())
+        self.assertEqual([x.read_bytes() for x in anteriores], [b"uno"])
 
     def test_tope(self):
         with self.assertRaises(ErrorCarpeta):
@@ -104,7 +106,7 @@ class Guardar(Base):
         (self.raiz / "a.txt").symlink_to(self.fuera)
         # sin reemplazar: no pisa (el enlace cuenta como existente) y no escribe fuera
         self.assertEqual(self.c.guardar("a.txt", b"x"), "a (2).txt")
-        # con reemplazar: se sustituye la ENTRADA, no el archivo de fuera
+        # con reemplazar: se sustituye la ENTRADA, no el archivo de fuera (el enlace se va a la papelera, sin seguirlo)
         self.assertEqual(self.c.guardar("a.txt", b"y", reemplazar=True), "a.txt")
         self.assertEqual(self.fuera.read_text(), "NO-DEBE-SALIR")
         self.assertFalse((self.raiz / "a.txt").is_symlink())
