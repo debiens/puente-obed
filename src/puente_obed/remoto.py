@@ -30,7 +30,7 @@ def _cuerpo_jsonrpc(r: red.Respuesta) -> object:
             if linea.startswith("data:"):
                 try:
                     ultimo = json.loads(linea[5:].strip())
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
         return ultimo
     return r.json()
@@ -97,10 +97,11 @@ class Remoto:
 
 
 def metadatos_del_puente(origen: str) -> dict:
-    """`GET /api/obed/puente` (sin sesión). Si no existe, lo mínimo: sólo el propio origen para descargar."""
+    """`GET /api/obed/puente` (sin sesión): los prefijos de descarga (`descargas`) y sus orígenes (`origenes`). Si no
+    existe o no contesta: ninguno (no se cae a «el propio origen»). `ok` dice si la respuesta fue buena."""
     try:
         r = red.get_json(f"{origen}/api/obed/puente")
         d = r.json() if r.estado == 200 else None
     except red.ErrorRed:
-        d = None
-    return d if isinstance(d, dict) else {"ok": False, "descargas": [origen]}
+        return {"ok": False, "descargas": [], "red": True}
+    return d if isinstance(d, dict) else {"ok": False, "descargas": []}

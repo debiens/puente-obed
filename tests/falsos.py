@@ -36,6 +36,8 @@ class DeBiensFalso:
         self.mcp_403 = False
         self.descargas: dict[str, tuple[int, dict, bytes]] = {}
         self.extra_puente: list[str] = []
+        self.sin_puente = False
+        self.cortar_renovacion = False  # rota en el servidor y corta la conexión antes de contestar
         self.hilo = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self.hilo.start()
 
@@ -135,8 +137,10 @@ class _Manejador(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "persona": "Fulana Prueba", "cuenta": "Cuenta Inventada",
                                     "permiso": "escribir_con_tarjeta", "expira_at": "2027-02-28T00:00:00Z"})
         if p.path == "/api/obed/puente":
+            if app.sin_puente:
+                return self._json(404, {"error": "no"})
             return self._json(200, {"ok": True, "version": 1, "mcp": f"{o}/api/mcp",
-                                    "descargas": [o, *app.extra_puente]})
+                                    "descargas": [f"{o}/doc/", *app.extra_puente]})
         if p.path in app.descargas:
             estado, cab, cuerpo = app.descargas[p.path]
             self.send_response(estado)
@@ -177,6 +181,11 @@ class _Manejador(BaseHTTPRequestHandler):
                     r["usado"] = True
                     app.renovaciones_hechas += 1
                     time.sleep(0.2)  # para que la carrera sea real
+                    if app.cortar_renovacion:
+                        app.emitir(r["cliente"])
+                        self.close_connection = True
+                        self.connection.shutdown(2)  # la respuesta se pierde: el servidor YA rotó
+                        return
                     return self._json(200, app.emitir(r["cliente"]))
             return self._json(400, {"error": "unsupported_grant_type"})
         if p == "/api/oauth/revocar":
