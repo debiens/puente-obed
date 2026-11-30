@@ -8,6 +8,15 @@ set -u
 # La VERSIÓN publicada que se instala (una etiqueta del repositorio; nunca lo último de una rama).
 VERSION="0.1.0"
 URL="https://github.com/debiens/puente-obed/archive/refs/tags/v${VERSION}.zip"
+# Para fijar un commit exacto (una etiqueta se puede mover): su número completo de 40 caracteres. Vacío = la etiqueta.
+COMMIT=""
+if [ -n "$COMMIT" ]; then
+  case "$COMMIT" in
+    *[!0-9a-f]*) printf '\033[33m%s\033[0m\n' "COMMIT tiene que ser el número completo del commit (40 caracteres)."; exit 1;;
+  esac
+  [ "${#COMMIT}" -eq 40 ] || { printf '\033[33m%s\033[0m\n' "COMMIT tiene que ser el número completo del commit (40 caracteres)."; exit 1; }
+  URL="https://github.com/debiens/puente-obed/archive/${COMMIT}.zip"
+fi
 # Respaldo, sólo si un día hiciera falta y a mano: https://github.com/debiens/puente-obed/archive/refs/heads/main.zip
 
 ENSAYO=""

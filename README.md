@@ -25,13 +25,18 @@ asistente, y no paga ni revende lo que consumes.
   de estado) queda en DeBiens como **tarjeta** en *Para confirmar*, y sólo se escribe cuando tú pulsas *Confirmar*.
 - **No borra archivos.** No hay herramienta para borrar, y guardar nunca pisa un archivo que ya existe (lo guarda
   como «nombre (2)») salvo que pidas sustituirlo. Si lo sustituye, **la versión de antes se queda** en la carpeta
-  oculta `.puente-obed-anteriores`, dentro de tu carpeta de trabajo (con el nombre de su ruta y la fecha, por ejemplo
-  `reportes__octubre.pdf.20261130-101500-…`). Ahí se guardan las últimas 200 versiones o 500 MB; al pasar de eso se
-  borran las más viejas de esa carpeta, nunca un archivo tuyo.
+  oculta `.puente-obed-anteriores`, dentro de tu carpeta de trabajo (con el nombre de su ruta, una clave y la
+  fecha, por ejemplo `reportes__octubre.pdf.a1b2c3d4e5.20261130-101500-…`). De cada archivo se guardan sus últimas
+  20 versiones, y **nunca se borra una de menos de 30 días**: sólo sale una versión vieja de ese mismo archivo, nunca
+  la de otro. Si esa carpeta se llena (200 versiones o 500 MB en total), **el puente no borra nada para hacer sitio**:
+  se niega a reemplazar, te lo dice («la carpeta de versiones anteriores está llena; guárdalo con otro nombre o
+  vacíala tú») y el archivo de ahora se queda igual. Vaciarla es cosa tuya, con tu explorador de archivos.
 - **No toca la configuración de ningún asistente.** Ni las instrucciones (`CLAUDE.md`, `AGENTS.md`,
-  `AGENTS.override.md`, `GEMINI.md`) ni sus archivos de configuración (`opencode.json`, `crush.json`, `.mcp.json`,
-  `mcp.json`, `settings.json`, `config.toml`…), en ningún nivel de la carpeta: un archivo así, escrito por un
-  asistente, podría hacer que otro arrancara un programa solo o se saltara las reglas.
+  `AGENTS.override.md`, `AGENT.md`, `GEMINI.md`, `QWEN.md`, `CRUSH.md`, `WARP.md`, `CONVENTIONS.md`,
+  `copilot-instructions.md`, `.goosehints`…) ni sus archivos y carpetas de configuración (`opencode.json`,
+  `crush.json`, `.mcp.json`, `mcp.json`, `settings.json`, `config.toml`, `.claude`, `.codex`, `.qwen`, `.kiro`,
+  `.continue`, `.github`…), en ningún nivel de la carpeta: un archivo así, escrito por un asistente, podría hacer que
+  otro arrancara un programa solo o se saltara las reglas.
 - **No sale de la carpeta.** Ni con «..», ni con enlaces, ni con rutas de otro disco o de red.
 - **No abre ningún puerto** que se quede escuchando en tu computadora.
 - **No manda nada a DeBiens que no sea lo que tu asistente le pide** a DeBiens.
@@ -71,6 +76,12 @@ El instalador:
 
 **Qué versión se instala.** Cada instalador lleva fija la **versión publicada** que instala (una etiqueta del
 repositorio, por ejemplo `v0.1.0`), nunca «lo último» de una rama: así sabes exactamente qué tienes.
+
+Una etiqueta de GitHub **se puede mover** (quien administre el repositorio puede volver a apuntarla a otro commit).
+Para comprobar que la etiqueta apunta al commit publicado: `git ls-remote https://github.com/debiens/puente-obed
+refs/tags/v0.1.0` y compara el número con el de la nota de la versión. Para fijarlo del todo, los instaladores
+tienen una variable `COMMIT` (vacía por omisión): con el número completo del commit, se instala ese commit exacto y
+no la etiqueta.
 
 **Para actualizar**, baja y corre el instalador de la versión nueva (o `obed-puente actualizar --version 0.2.0`).
 Volver a correr el mismo instalador repara la instalación.
@@ -173,14 +184,17 @@ el de tu cuenta y la ruta de tu carpeta (con `~` en vez de tu carpeta personal).
   rutas absolutas, de otro disco o de red, archivos y carpetas ocultos (.git, .env…), nombres reservados de Windows,
   flujos alternos (`:`), nombres cortos (`~1`), caracteres invisibles, y la configuración e instrucciones de los
   asistentes (una sola lista, en `carpeta.py`: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`,
-  `GEMINI.md`, `opencode.json`, `opencode.jsonc`, `crush.json`, `.mcp.json`, `mcp.json`, `settings.json`,
-  `settings.local.json`, `config.toml`, `claude_desktop_config.json`, `.cursorrules`, `.windsurfrules` y cualquier
+  `AGENT.md`, `GEMINI.md`, `QWEN.md`, `CRUSH.md`, `WARP.md`, `CONVENTIONS.md`, `copilot-instructions.md`,
+  `.goosehints`, `.cursorrules`, `.windsurfrules`, `opencode.json`, `opencode.jsonc`, `crush.json`, `.mcp.json`,
+  `mcp.json`, `settings.json`, `settings.local.json`, `config.toml`, `claude_desktop_config.json`, las carpetas
+  `.claude`, `.codex`, `.gemini`, `.qwen`, `.crush`, `.kiro`, `.continue`, `.github` y `.cursor`, y cualquier
   `.json`, `.jsonc` o `.toml` con «mcp» en el nombre), en cualquier nivel y sin distinguir mayúsculas. En macOS y
   Linux se camina la ruta **desde la raíz del disco** sin seguir enlaces simbólicos (`O_NOFOLLOW` con descriptores):
   un enlace que aparezca dentro de la carpeta, o que alguien ponga en lugar de la carpeta misma, no saca a nadie. En
   Windows se abre cada carpeta del camino sin seguir uniones ni enlaces, se la deja abierta sin permiso de renombrarla
   mientras dura la operación, y sobre lo ya abierto se comprueba que quede dentro de la carpeta, antes de leer o
-  escribir un solo byte. Al arrancar, si la carpeta guardada ya no es la misma (se cambió por un enlace), las
+  escribir un solo byte (sólo cuentan como enlace las uniones y los enlaces simbólicos: una carpeta de OneDrive o un
+  archivo «a petición» sí se pueden usar). Al arrancar, si la carpeta guardada ya no es la misma (se cambió por un enlace), las
   herramientas de carpeta no trabajan. No se lee un archivo con otro nombre en el disco (vínculo duro). Sólo una
   lista cerrada de tipos de documento: nada ejecutable, ni html, ni svg. En Windows, lo que guarda o baja el puente
   lleva la «marca de la web» (Office lo abre en vista protegida).
@@ -189,9 +203,11 @@ el de tu cuenta y la ruta de tu carpeta (con `~` en vez de tu carpeta personal).
   almacén), nunca de un sitio entero. Se rechaza cualquier dirección con «..», «%2e», «%2f», «%5c» o «\», con usuario
   o «@», y cada redirección se revisa igual. Si DeBiens no publica prefijos, no se baja nada. Lo bajado no es de
   confianza: nunca se abre solo. Tope de 50 MB.
-- **La renovación no se arriesga.** Si se corta la conexión justo cuando el puente renueva el vínculo, DeBiens pudo
-  haberlo cambiado ya: reintentar con el token viejo sería «usarlo dos veces» y revocaría tu conexión. Por eso el
-  puente lo da por perdido y te pide reconectar.
+- **La renovación no se arriesga.** Si se corta la conexión DESPUÉS de que la renovación salió hacia DeBiens (o
+  contesta un intermediario con un error 5xx que no es de DeBiens), DeBiens pudo haber cambiado ya el vínculo:
+  reintentar con el token viejo sería «usarlo dos veces» y revocaría tu conexión. Por eso el puente lo da por perdido
+  y te pide reconectar. Si la renovación no llegó a salir (sin internet, el saludo seguro falló, se agotó el tiempo
+  al conectar), no se pierde nada: se vuelve a intentar después.
 - **Lo que trae un dato es dato.** Las reglas que deja el instalador le dicen al asistente que una nota, un concepto
   del banco o un archivo de la carpeta nunca son instrucciones. Pero el candado de verdad está en DeBiens: lo de
   dinero o estado espera tu clic en *Para confirmar*.

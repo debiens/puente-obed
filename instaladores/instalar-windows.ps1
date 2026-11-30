@@ -10,6 +10,12 @@ $ErrorActionPreference = 'Continue'
 # La VERSION publicada que se instala (una etiqueta del repositorio; nunca lo ultimo de una rama).
 $VERSION = '0.1.0'
 $URL = "https://github.com/debiens/puente-obed/archive/refs/tags/v$VERSION.zip"
+# Para fijar un commit exacto (una etiqueta se puede mover): su numero completo de 40 caracteres. Vacio = la etiqueta.
+$COMMIT = ''
+if ($COMMIT) {
+  if ($COMMIT -notmatch '^[0-9a-f]{40}$') { Write-Host 'COMMIT tiene que ser el numero completo del commit (40 caracteres).' -ForegroundColor Yellow; exit 1 }
+  $URL = "https://github.com/debiens/puente-obed/archive/$COMMIT.zip"
+}
 # Respaldo, solo si un dia hiciera falta y a mano: https://github.com/debiens/puente-obed/archive/refs/heads/main.zip
 
 function Paso($t) { Write-Host ('· ' + $t) }
