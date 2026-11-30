@@ -10,16 +10,23 @@ Reglas que no se negocian:
     los 5 s sigue, matar el árbol entero (`killpg` / `taskkill /T /F`).
   · La salida se lee renglón a renglón con tope (8 MB por renglón) y stderr en un hilo aparte que guarda sólo lo
     último (64 KB): un asistente que escribe sin parar no llena la memoria ni traba el tubo.
+  · Cuando el asistente termina, su grupo entero se mata (POSIX: `killpg` con SIGKILL, antes de cosechar al líder si
+    el sistema deja esperar sin cosechar): nada de lo que lanzó se queda corriendo sin que nadie lo vea. Y si algo
+    escapó del grupo y sigue con la salida abierta, se deja de leer a los 10 s de que salió el asistente.
+  · En Windows no hay grupo que matar después de que sale el asistente (taskkill /T necesita al padre vivo): un Job
+    Object lo cerraría; queda anotado en el README.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import signal
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -76,16 +83,64 @@ def escribir_reglas(carpeta: str) -> Path:
     return destino
 
 
+def _grafias(nombre: str) -> list[str]:
+    """La lista única va en minúsculas; las instrucciones se escriben con su raíz en mayúsculas (CLAUDE.md,
+    CLAUDE.local.md, AGENTS.override.md): las dos grafías."""
+    if nombre.endswith(".md") and not nombre.startswith(".") and nombre != "copilot-instructions.md":
+        partes = nombre.split(".")
+        return [nombre, ".".join([partes[0].upper(), *partes[1:]])]
+    return [nombre]
+
+
+def reglas_de_configuracion() -> list[str]:
+    """Las reglas `Edit(…)` y `Write(…)` que le niegan a Claude Code tocar, en cualquier nivel de la carpeta, la
+    configuración y las instrucciones de los asistentes: la LISTA ÚNICA de `carpeta.py` (la misma que niegan las
+    herramientas de carpeta), sus carpetas por dentro y los .json/.jsonc/.toml con «mcp» en el nombre. Las rutas sin
+    «/» al principio son relativas a la carpeta de trabajo. Lo que se escape por otra grafía lo atrapa la cuarentena."""
+    from puente_obed.carpeta import CONFIG_DE_ASISTENTES
+
+    patrones: list[str] = []
+    for nombre in sorted(CONFIG_DE_ASISTENTES):
+        for g in _grafias(nombre):
+            patrones.append(f"**/{g}")
+        if nombre.startswith(".") and "." not in nombre[1:]:
+            patrones.append(f"**/{nombre}/**")  # .claude, .codex, .vscode…: todo lo de dentro
+    patrones += ["**/*mcp*.json", "**/*mcp*.jsonc", "**/*mcp*.toml"]
+    vistos: set[str] = set()
+    unicos = [x for x in patrones if not (x in vistos or vistos.add(x))]
+    return [f"{herramienta}({p})" for p in unicos for herramienta in ("Edit", "Write")]
+
+
+def escribir_permisos() -> Path:
+    """Las mismas reglas en un archivo de `--settings` (0600, en la configuración del puente). En el modo restringido,
+    `--settings` sí se aplica. Es la ÚNICA vía para un Claude Code instalado como `.cmd` en Windows: los paréntesis de
+    `Edit(…)` en la línea de órdenes los interpretaría cmd (y `_seguro_en_windows` no lo lanzaría)."""
+    carpeta = cfgmod.asegurar_carpeta_config()
+    destino = carpeta / "espejo-permisos.json"
+    datos = {"permissions": {"deny": reglas_de_configuracion()}}
+    cfgmod.escribir_atomico(destino, json.dumps(datos, ensure_ascii=False, indent=2).encode("utf-8"), 0o600)
+    return destino
+
+
 def args_claude(exe: str, mcp_config: str | os.PathLike, seguir: str | None = None, *,
-                reglas: str | os.PathLike | None = None, comandos: bool = True) -> list[str]:
+                reglas: str | os.PathLike | None = None, comandos: bool = True,
+                permisos: str | os.PathLike | None = None) -> list[str]:
     """★ `--restricted`: Claude Code sin modificar, en su modo restringido: no lee los archivos de configuración del
     usuario, del proyecto ni de la carpeta (un `.claude/settings.local.json` con ganchos que un pedido anterior dejara
     en la carpeta no se carga), confina sus herramientas de archivos a la carpeta de trabajo, y escribir configuración,
     git o herramientas pide permiso (que se contesta en DeBiens). Sin `--tools`, no tiene comandos ni WebFetch
-    («sin comandos»); con `--tools default`, los tiene, y cada uno pide permiso (★ «comandos con tu permiso»)."""
+    («sin comandos»); con `--tools default`, los tiene, y piden permiso salvo los que Claude Code da por seguros (los
+    de sólo leer y los de archivos dentro de la carpeta) (★ «comandos con tu permiso»).
+    `--disable-slash-commands`: sin habilidades ni comandos «/» (un pedido que empieza con «/» es texto). Y la
+    configuración de los asistentes en la carpeta, negada: `--disallowedTools` (salvo en un `.cmd`) y `--settings`."""
     args = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits", "--restricted",
-            "--allowedTools", "mcp__debiens", "--mcp-config", str(mcp_config), "--strict-mcp-config"]
+            "--disable-slash-commands", "--allowedTools", "mcp__debiens"]
+    if not exe.lower().endswith((".cmd", ".bat")):
+        args += ["--disallowedTools", *reglas_de_configuracion()]
+    args += ["--mcp-config", str(mcp_config), "--strict-mcp-config"]
+    if permisos:
+        args += ["--settings", str(permisos)]
     if comandos:
         args += ["--tools", "default"]
     if reglas:
@@ -121,6 +176,57 @@ def seguro(args: list[str]) -> bool:
     return _seguro_en_windows(args[0], args)
 
 
+def problema_config_codex(ruta: Path | None = None) -> str | None:
+    """Codex lee su propia configuración (`$CODEX_HOME/config.toml`, o `~/.codex/config.toml`) aunque lo lance el
+    puente. Si ahí le dan más de lo que el chat permite —otros servidores MCP, más carpetas para escribir, internet
+    para sus comandos, acceso total— o no se puede revisar, Codex no se usa desde el chat. None si todo está bien (o
+    si no hay archivo)."""
+    ruta = ruta or asistentes.ruta_codex()
+    donde = cfgmod.casa_corta(ruta)
+    try:
+        texto = ruta.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return f"Codex no se usa desde el chat: no pude leer su configuración ({donde})."
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        return (f"Codex no se usa desde el chat: con este Python (anterior a 3.11) no puedo revisar su configuración "
+                f"({donde}).")
+    try:
+        datos = tomllib.loads(texto)
+    except Exception:
+        return f"Codex no se usa desde el chat: su configuración ({donde}) no se entiende."
+    secciones = [datos]
+    perfil = datos.get("profile")
+    if isinstance(perfil, str) and isinstance(datos.get("profiles"), dict):
+        activo = datos["profiles"].get(perfil)
+        if isinstance(activo, dict):
+            secciones.append(activo)  # el perfil activo manda sobre lo de arriba
+    for s in secciones:
+        mcp = s.get("mcp_servers")
+        if mcp is not None and not isinstance(mcp, dict):
+            return f"Codex no se usa desde el chat: su configuración ({donde}) no se entiende (mcp_servers)."
+        otros = sorted(str(k) for k in mcp if k != "debiens") if isinstance(mcp, dict) else []
+        if otros:
+            return (f"Codex no se usa desde el chat: su configuración ({donde}) le pone otros servidores MCP ("
+                    + ", ".join(otros[:5]) + "). Quítalos para usarlo desde DeBiens.")
+        if s.get("sandbox_mode") == "danger-full-access":
+            return (f"Codex no se usa desde el chat: su configuración ({donde}) le da acceso total "
+                    "(sandbox_mode = \"danger-full-access\").")
+        caja = s.get("sandbox_workspace_write")
+        if caja is not None and not isinstance(caja, dict):
+            return f"Codex no se usa desde el chat: su configuración ({donde}) no se entiende (sandbox_workspace_write)."
+        if isinstance(caja, dict) and caja.get("writable_roots"):
+            return (f"Codex no se usa desde el chat: su configuración ({donde}) le deja escribir fuera de la carpeta de "
+                    "trabajo (writable_roots).")
+        if isinstance(caja, dict) and caja.get("network_access") is True:
+            return (f"Codex no se usa desde el chat: su configuración ({donde}) les abre internet a sus comandos "
+                    "(network_access = true).")
+    return None
+
+
 _versiones: dict[str, str] = {}
 
 
@@ -140,6 +246,13 @@ def version_de(ruta: str) -> str:
             pass
     _versiones[ruta] = v
     return v
+
+
+def _cerrar(f) -> None:
+    try:
+        f.close()
+    except (OSError, ValueError):
+        pass
 
 
 def _sin_ventana() -> dict:
@@ -167,6 +280,38 @@ class Proceso:
         self._err_cerrojo = threading.Lock()
         self._hilo_err = threading.Thread(target=self._leer_err, daemon=True)
         self._hilo_err.start()
+        self._lector: threading.Thread | None = None
+        self.salio = threading.Event()  # el asistente (el líder del grupo) ya terminó
+        self._vigia = threading.Thread(target=self._vigilar, daemon=True)
+        self._vigia.start()
+
+    def _vigilar(self) -> None:
+        """Cuando sale el asistente, su grupo entero se va. Con `waitid(WNOWAIT)` se espera SIN cosechar: mientras el
+        líder no se cosecha, su número (que es el del grupo) no lo puede tomar otro proceso, y el `killpg` sólo alcanza
+        a los suyos."""
+        if os.name != "nt":
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                try:
+                    os.waitid(os.P_PID, self.p.pid, os.WEXITED | os.WNOWAIT)
+                except (ChildProcessError, OSError):
+                    pass
+            else:  # pragma: no cover - sin waitid: se cosecha y luego se mata el grupo (casi igual de seguro)
+                try:
+                    self.p.wait()
+                except Exception:
+                    pass
+            self._matar_grupo()
+        try:
+            self.p.wait()
+        except Exception:
+            pass
+        self.salio.set()
+
+    def _matar_grupo(self) -> None:
+        try:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
     @property
     def pid(self) -> int:
@@ -181,6 +326,7 @@ class Proceso:
             except (OSError, ValueError):
                 return
             if not b:
+                _cerrar(f)
                 return
             with self._err_cerrojo:
                 self._err += b
@@ -228,8 +374,38 @@ class Proceso:
             if self._entrada_abierta:
                 self._cerrar_entrada()
 
-    def renglones(self):
-        """Cada renglón de stdout (bytes). Uno de más de 8 MB se descarta entero y se avisa con `None`."""
+    def renglones(self, plazo_tras_salir: float = 10.0):
+        """Cada renglón de stdout (bytes). Uno de más de 8 MB se descarta entero y se avisa con `None`. Se lee en un
+        hilo aparte: si a `plazo_tras_salir` segundos de que salió el asistente nadie cerró la salida (algo escapó de su
+        grupo y la tiene abierta), se deja de esperar. Lo que ya llegó se entrega entero."""
+        cola: queue.Queue = queue.Queue(maxsize=64)
+        fin = object()
+
+        def leer() -> None:
+            try:
+                for x in self._renglones_crudos():
+                    cola.put(x)
+            finally:
+                _cerrar(self.p.stdout)  # nadie más lee este tubo: se suelta aquí, aunque el turno ya no espere
+                cola.put(fin)
+
+        self._lector = threading.Thread(target=leer, daemon=True)
+        self._lector.start()
+        limite = None
+        while True:
+            if limite is None and self.salio.is_set():
+                limite = time.monotonic() + plazo_tras_salir
+            try:
+                x = cola.get(timeout=0.2)
+            except queue.Empty:
+                if limite is not None and time.monotonic() >= limite:
+                    return
+                continue
+            if x is fin:
+                return
+            yield x
+
+    def _renglones_crudos(self):
         f = self.p.stdout
         while True:
             try:
@@ -251,10 +427,15 @@ class Proceso:
             yield linea
 
     def cerrar(self) -> None:
-        """Suelta los tubos cuando el proceso ya terminó."""
+        """Suelta los tubos cuando el proceso ya terminó. Un tubo que todavía lee un hilo (porque algo escapado lo
+        tiene abierto) se deja: cerrarlo esperaría a ese hilo."""
         self.cerrar_entrada()
         self._hilo_err.join(1.0)
-        for f in (self.p.stdout, self.p.stderr):
+        if self._lector is not None:
+            self._lector.join(0.5)
+        for f, hilo in ((self.p.stdout, self._lector), (self.p.stderr, self._hilo_err)):
+            if hilo is not None and hilo.is_alive():
+                continue
             try:
                 f.close()
             except (OSError, ValueError):

@@ -52,13 +52,13 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--config", help="La carpeta de configuración (la pone el instalador).")
     es = sub.add_parser("espejo", help="El chat de Obed en DeBiens maneja a tu asistente en esta computadora (Ctrl+C sale).")
     es.add_argument("--sin-comandos", action="store_true",
-                    help="Tu asistente no corre comandos ni abre páginas (y Codex no se ofrece). Sin esto, cada comando "
-                         "pide tu permiso en DeBiens.")
+                    help="Tu asistente no corre comandos ni abre páginas (y Codex no se ofrece) esta vez, aunque estén "
+                         "encendidos con «obed-puente comandos si».")
     es.add_argument("--fondo", action="store_true", help="Sin terminal (lo usa el botón de DeBiens): la bitácora va a "
                     "espejo.log y se cierra solo tras 12 horas sin pedidos.")
     es.add_argument("--parar", action="store_true", help="Cierra el chat de Obed que esté abierto en esta computadora.")
     co = sub.add_parser("comandos", help="Ve o cambia si el chat de Obed deja correr comandos aquí (por omisión, no).")
-    co.add_argument("valor", nargs="?", choices=["si", "sí", "no"], help="si: cada comando pide permiso en DeBiens; no: ninguno.")
+    co.add_argument("valor", nargs="?", choices=["si", "sí", "no"], help="si: piden permiso en DeBiens (salvo los que Claude Code da por seguros); no: ninguno.")
     ll = sub.add_parser("llave", help="Guarda (o quita) tu llave de API para el chat de Obed «con tu llave».")
     ll.add_argument("proveedor", choices=["anthropic", "openai"], help="De quién es la llave.")
     ll.add_argument("--quitar", action="store_true", help="La quita de esta computadora.")

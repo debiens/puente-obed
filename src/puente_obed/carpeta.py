@@ -74,7 +74,7 @@ CONFIG_DE_ASISTENTES = frozenset({
     "opencode.json", "opencode.jsonc", "crush.json", ".mcp.json", "mcp.json", "settings.json", "settings.local.json",
     "config.toml", "claude_desktop_config.json",
     # carpetas
-    ".claude", ".codex", ".gemini", ".qwen", ".crush", ".kiro", ".continue", ".github", ".cursor",
+    ".claude", ".codex", ".gemini", ".qwen", ".crush", ".kiro", ".continue", ".github", ".cursor", ".vscode",
 })
 
 

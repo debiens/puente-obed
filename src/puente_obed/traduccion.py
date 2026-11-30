@@ -29,7 +29,8 @@ ESTADOS_PLAN = ("pendiente", "en_curso", "hecho")
 COMANDOS = ("Bash", "PowerShell")
 OCULTAS = ("ToolSearch",)  # internas de Claude Code: no son un paso de la persona
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-_HILO_CODEX = re.compile(r"[0-9A-Za-z-]{8,80}")
+# Nunca empieza con «-»: va como argumento de `codex exec resume`, y uno que empezara con guion sería una opción.
+_HILO_CODEX = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]{7,79}")
 _ID = re.compile(r"[A-Za-z0-9_.:\-]{1,100}")
 _VERSION = re.compile(r"[0-9A-Za-z.+\-]{1,40}")
 _ESTADO_MCP = re.compile(r"[a-z_\-]{1,30}")
@@ -77,6 +78,19 @@ def limpiar(t: str) -> str:
 
 def recortar(t: str, tope: int) -> str:
     return t if len(t) <= tope else t[:max(0, tope - len(RECORTADO))] + RECORTADO
+
+
+# Lo que no se ve en una pantalla y cambia lo que se lee: controles (salvo salto de línea, tabulador y el \r de un \r\n),
+# marcas de dirección (texto «al revés») y caracteres de ancho cero.
+_NO_SE_VE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064"
+                       "\u2066-\u2069\ufeff]|\r(?!\n)")
+
+
+def se_ensena_entero(t: str) -> bool:
+    """¿Este texto se ve en pantalla tal cual es? No, si lleva controles, marcas de dirección o caracteres de ancho
+    cero (con ellos, lo que la persona lee y lo que corre serían dos cosas distintas), o algo que `limpiar` cambiaría
+    (un NUL, un sustituto suelto)."""
+    return not _NO_SE_VE.search(t) and limpiar(t) == t
 
 
 def para_terminal(t: object, tope: int = 200) -> str:

@@ -176,8 +176,8 @@ def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
                 avisar(TITULO, "Primero elige la carpeta de trabajo (en DeBiens, «Elegir la carpeta», u «obed-puente carpeta»).")
                 return 1
             if not confirmar(TITULO, f"¿Abrir el chat de Obed en esta computadora?\n\nLo que pidas en la ventana de Obed "
-                                     f"de DeBiens ({cfg.origen}) lo hará tu asistente aquí, en {cfg.carpeta}; cada "
-                                     "comando te pide permiso allá. Si tú no lo pediste, contesta que no."):
+                                     f"de DeBiens ({cfg.origen}) lo hará tu asistente aquí, en {cfg.carpeta}; lo que "
+                                     "no sea seguro te pide permiso allá. Si tú no lo pediste, contesta que no."):
                 return 1
             if not _abrir_chat_en_fondo(lanzar_chat):
                 avisar(TITULO, "No pude abrir el chat. Ábrelo en una terminal: obed-puente espejo")
@@ -306,7 +306,8 @@ def cmd_comandos(valor: str | None) -> int:
     """`obed-puente comandos [si|no]`: ver o cambiar si el chat de Obed deja correr comandos en esta computadora."""
     cfg = cfgmod.leer_config()
     if valor is None:
-        print("Comandos en el chat de Obed: " + ("encendidos (cada uno te pide permiso en DeBiens)." if comandos_encendidos(cfg)
+        print("Comandos en el chat de Obed: " + ("encendidos (te piden permiso en DeBiens, salvo los que Claude Code da por seguros)."
+                                                  if comandos_encendidos(cfg)
                                                   else "apagados (lo recomendado): «obed-puente comandos si» los enciende."))
         return 0
     if valor not in ("si", "sí", "no"):
@@ -315,9 +316,10 @@ def cmd_comandos(valor: str | None) -> int:
     cfg.extra["comandos"] = valor != "no"
     cfgmod.guardar_config(cfg)
     if cfg.extra["comandos"]:
-        print("Listo: tu asistente podrá correr comandos y abrir páginas, y CADA UNO te pedirá permiso en la ventana de "
-              "Obed de DeBiens (Codex también se ofrece: él no pregunta, corre los suyos en su caja de arena). Ojo: "
-              "quien pueda usar tu sesión de DeBiens podría pedirle cosas a tu asistente y contestar sus permisos.")
+        print("Listo: tu asistente podrá correr comandos y abrir páginas, y te pedirá permiso en la ventana de Obed de "
+              "DeBiens (salvo los que Claude Code da por seguros: los de sólo leer y los de archivos dentro de la "
+              "carpeta). Codex también se ofrece: él no pregunta, corre los suyos en su caja de arena. Ojo: quien "
+              "pueda usar tu sesión de DeBiens podría pedirle cosas a tu asistente y contestar sus permisos.")
     else:
         print("Listo: el chat de Obed ya no deja correr comandos ni abrir páginas en esta computadora.")
     from puente_obed import espejo

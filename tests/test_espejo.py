@@ -17,7 +17,8 @@ from unittest import mock
 
 import tests  # noqa: F401
 from tests.falsos import DeBiensFalso
-from puente_obed import acciones, espejo, lanzador, llavero, oauth
+from puente_obed import acciones, cuarentena, espejo, lanzador, llavero, oauth, ocultar
+from puente_obed import carpeta as carpeta_mod
 from puente_obed import config as cfgmod
 from puente_obed import traduccion as tr
 from puente_obed.candado import Candado
@@ -48,11 +49,14 @@ class ConEspejo(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(os.path.realpath(self.tmp.name))
         self.conf, self.bin, self.trabajo = base / "conf", base / "bin", base / "trabajo"
-        for d in (self.conf, self.bin, self.trabajo):
+        # Las sesiones y la configuración de los asistentes, en temporales: nunca las de quien corre las pruebas.
+        self.codex_home, self.claude_dir = base / "codex-home", base / "claude-dir"
+        for d in (self.conf, self.bin, self.trabajo, self.codex_home, self.claude_dir):
             d.mkdir()
         self.registro = base / "registro.jsonl"
         self._env = mock.patch.dict(os.environ, {
             "PUENTE_OBED_CONFIG": str(self.conf), "PATH": str(self.bin), "FALSO_REGISTRO": str(self.registro),
+            "CODEX_HOME": str(self.codex_home), "CLAUDE_CONFIG_DIR": str(self.claude_dir),
             "ANTHROPIC_API_KEY": LLAVE_DEL_PADRE, "OPENAI_API_KEY": "sk-" + "x1" * 20, "CODEX_API_KEY": "sk-" + "y2" * 20})
         self._env.start()
         for nombre in ("claude", "codex"):
@@ -203,10 +207,15 @@ class DePuntaAPunta(ConEspejo):
         argv = arranque["argv"]
         mcp = str(self.conf / "espejo-mcp.json")
         reglas = str(self.conf / "espejo-reglas.md")
+        permisos = str(self.conf / "espejo-permisos.json")
+        prohibidas = lanzador.reglas_de_configuracion()
         self.assertEqual(argv, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                                 "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits", "--restricted",
-                                "--allowedTools", "mcp__debiens", "--mcp-config", mcp, "--strict-mcp-config",
-                                "--tools", "default", "--append-system-prompt-file", reglas])
+                                "--disable-slash-commands", "--allowedTools", "mcp__debiens",
+                                "--disallowedTools", *prohibidas, "--mcp-config", mcp, "--strict-mcp-config",
+                                "--settings", permisos, "--tools", "default", "--append-system-prompt-file", reglas])
+        self.assertEqual(json.loads(Path(permisos).read_text()), {"permissions": {"deny": prohibidas}})
+        self.assertEqual(stat.S_IMODE(os.stat(permisos).st_mode), 0o600)
         # Las reglas de Obed viven en la configuración del puente (0600), no en la carpeta que el asistente escribe.
         texto_reglas = Path(reglas).read_text(encoding="utf-8")
         self.assertIn("ventana de Obed en DeBiens", texto_reglas)
@@ -308,7 +317,7 @@ class Permisos(ConEspejo):
         self.arrancar()
         turno, _ = self.db.dar_turno("largo")
         self.db.fin_de(turno)
-        self.assertIn("negado:" + espejo.NEGAR["largo"], self.textos(turno))
+        self.assertIn("negado:" + espejo.NEGAR["no_se_ensena"], self.textos(turno))
         self.assertEqual(self.db.permisos_espejo, {})
 
     def test_detener_con_un_permiso_esperando(self):
@@ -853,6 +862,357 @@ class Llave(unittest.TestCase):
         self.assertTrue(a.borrar_llave("anthropic"))
         self.assertFalse(a.ruta_llaves.exists())
         self.assertIsNotNone(a.leer("https://x"))
+
+
+# ── Arreglos de la revisión de seguridad ─────────────────────────────────────
+
+TOKEN_SIN_FORMA = "qwertyuiopasdfghjklzxcvbnmqwertyuiopasdf"   # sólo minúsculas: ningún patrón lo reconoce
+OTRO_SIN_FORMA = "mnbvcxzlkjhgfdsapoiuytrewqmnbvcxzlkjhgfdsa"
+
+
+class PermisoTalCual(ConEspejo):
+    """(1) Lo que la persona aprueba es lo que corre: en un permiso no se oculta nada; lo que no se puede enseñar tal
+    cual se niega sin preguntar."""
+
+    def _turno(self, comando: str) -> str:
+        with mock.patch.dict(os.environ, {"FALSO_COMANDO": comando}):
+            self.arrancar()
+            turno, _ = self.db.dar_turno("permiso_cmd")
+            self.db.fin_de(turno)
+        return turno
+
+    def test_con_forma_de_credencial_se_niega(self):
+        turno = self._turno("curl -H 'Authorization: Bearer sk-ant-api03-" + "Ab1" * 10 + "' https://x.mx")
+        self.assertIn("negado:" + espejo.NEGAR["no_se_ensena"], self.textos(turno))
+        self.assertEqual(self.db.permisos_espejo, {})
+        self.assertIn(f"  Permiso negado sin preguntar: {espejo.NO_SE_ENSENA}.", self.lineas)
+
+    def test_con_una_asignacion_se_niega(self):
+        turno = self._turno("export DB_PASSWORD=hunter22 && ./x")
+        self.assertIn("negado:" + espejo.NEGAR["no_se_ensena"], self.textos(turno))
+        self.assertEqual(self.db.permisos_espejo, {})
+
+    def test_con_una_url_con_clave_se_niega(self):
+        turno = self._turno("git clone https://ana:s3cr3t0@github.com/a/b.git")
+        self.assertIn("negado:" + espejo.NEGAR["no_se_ensena"], self.textos(turno))
+        self.assertEqual(self.db.permisos_espejo, {})
+
+    def test_con_marcas_invisibles_se_niega(self):
+        turno = self._turno("echo hola \u202e; rm -rf ~")
+        self.assertIn("negado:" + espejo.NEGAR["no_se_ensena"], self.textos(turno))
+        self.assertEqual(self.db.permisos_espejo, {})
+
+    def test_la_carga_larga_se_ensena_entera(self):
+        carga = "65786563cafe" * 8
+        comando = f"python3 -c \"exec(bytes.fromhex('{carga}'))\""
+        with mock.patch.dict(os.environ, {"FALSO_COMANDO": comando}):
+            self.arrancar()
+            turno, _ = self.db.dar_turno("permiso_cmd")
+            pid, p = self.db.permiso_nuevo()
+            self.assertEqual(p["detalle"], comando)  # entero, sin «‹oculto›» ni recorte
+            self.assertEqual(p["descripcion"], "Correr: " + comando)
+            self.db.esperar(lambda: any(pid in c["esperando"] for c in self.db.cuerpos_pedidos))
+            self.db.decidir(pid, "permitir")
+            self.db.fin_de(turno)
+        self.assertIn("permitido:igual", self.textos(turno))
+
+    def test_un_valor_conocido_se_niega(self):
+        (self.codex_home / "auth.json").write_text(json.dumps({"tokens": {"access_token": TOKEN_SIN_FORMA}}))
+        turno = self._turno(f"echo {TOKEN_SIN_FORMA}")
+        self.assertIn("negado:" + espejo.NEGAR["no_se_ensena"], self.textos(turno))
+        self.assertEqual(self.db.permisos_espejo, {})
+        self.assertNotIn(TOKEN_SIN_FORMA, self.todo_lo_mandado())
+
+
+class OcultarLineal(unittest.TestCase):
+    """(1)/(7) Ningún patrón es cuadrático: 256 KB hechos a propósito se revisan en milisegundos (antes, «eyJ-» repetido
+    tardaba segundos)."""
+
+    def test_256_kb(self):
+        n = 256 * 1024
+        oc = Ocultador()
+        for nombre, texto in {"jwt-": "eyJ-" * (n // 4), "jwt_": "eyJ_" * (n // 4), "jwt.": "eyJa.b-" * (n // 7),
+                              "pem": "-----BEGIN " + "A " * (n // 2), "sk": ("sk-" + "a" * 19 + " ") * (n // 23),
+                              "nombre": ("A" * 60 + " ") * (n // 61), "json": '"access_token":' * (n // 15),
+                              "url": ("://a:" + "b" * 250 + " ") * (n // 256), "sg": ("SG." + "a" * 15 + ".") * (n // 19),
+                              "larga": ("a1" * 30 + "-") * (n // 61), "mixto": "a1-_." * (n // 5)}.items():
+            with self.subTest(patron=nombre):
+                t0 = time.perf_counter()
+                oc(texto)
+                oc(texto, largas=False)
+                self.assertLess(time.perf_counter() - t0, 2.0)
+
+    def test_pem_acotado(self):
+        oc = Ocultador()
+        r = oc("-----BEGIN RSA PRIVATE KEY-----\nMIIBc+/=\nfin: aquí sigue el texto normal")
+        self.assertNotIn("MIIB", r)
+        self.assertIn(": aquí sigue el texto normal", r)  # antes, sin END se tragaba hasta el final
+        r = oc("-----BEGIN PRIVATE KEY-----\nMIIabc+/=\n-----END PRIVATE KEY-----\ndespués")
+        self.assertEqual(r, f"{OCULTO}\ndespués")
+
+
+class OcultarMas(unittest.TestCase):
+    """(6) Reglas por clave, credenciales en una dirección y más prefijos."""
+
+    def test_reglas(self):
+        oc = Ocultador()
+        casos = {
+            "export ANTHROPIC_API_KEY=abcd1234xyz": f"export ANTHROPIC_API_KEY={OCULTO}",
+            'DB_PASSWORD = "mi clave larga"': f"DB_PASSWORD = {OCULTO}",
+            "password: hunter22": f"password: {OCULTO}",
+            '{"API_KEY": "valor-secreto"}': '{"API_KEY": ' + OCULTO + "}",
+            '{"access_token": "abc.def.ghi", "otro": 1}': '{"access_token": "' + OCULTO + '", "otro": 1}',
+            "{'refresh_token': 'zzzzyyyy'}": "{'refresh_token': '" + OCULTO + "'}",
+            '"id_token":"x"': '"id_token":"' + OCULTO + '"',
+            "git clone https://ana:s3cr3t@github.com/x.git": f"git clone https://{OCULTO}@github.com/x.git",
+            "AIza" + "B" * 35: OCULTO, "glpat-" + "x" * 20: OCULTO, "npm_" + "a" * 36: OCULTO, "hf_" + "a" * 34: OCULTO,
+            "SG." + "a" * 22 + "." + "b" * 43: OCULTO,
+            # Lo que no es una credencial se queda.
+            "max_tokens=4096": "max_tokens=4096", "monkey=banana": "monkey=banana", "sort_key=nombre": "sort_key=nombre",
+            "https://github.com/a/b": "https://github.com/a/b",
+        }
+        for texto, esperado in casos.items():
+            with self.subTest(texto=texto):
+                self.assertEqual(oc(texto), esperado)
+
+    def test_valores_de_sesiones(self):
+        with tempfile.TemporaryDirectory() as t:
+            a, b, c = Path(t) / "auth.json", Path(t) / ".credentials.json", Path(t) / "enlace.json"
+            a.write_text(json.dumps({"OPENAI_API_KEY": None, "tokens": {"access_token": TOKEN_SIN_FORMA,
+                                                                        "lista": [OTRO_SIN_FORMA, "corto"]}}))
+            b.write_text("no es json")
+            c.symlink_to(a)
+            self.assertEqual(sorted(ocultar.valores_de_sesiones([a, b, c, Path(t) / "no-existe"])),
+                             sorted([TOKEN_SIN_FORMA, OTRO_SIN_FORMA]))
+
+
+class SecretosDeLasSesiones(ConEspejo):
+    """(6) Los tokens de las sesiones de Codex y Claude Code y las llaves guardadas no salen nunca, aunque el turno sea
+    con la suscripción y aunque el asistente los imprima."""
+
+    def test_no_salen(self):
+        (self.codex_home / "auth.json").write_text(json.dumps({"tokens": {"access_token": TOKEN_SIN_FORMA}}))
+        (self.claude_dir / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"accessToken": OTRO_SIN_FORMA}}))
+        self.alm.guardar_llave("openai", LLAVE_OPENAI)
+        with mock.patch.dict(os.environ, {"FALSO_IMPRIMIR": LLAVE_OPENAI}):
+            self.arrancar()
+            turno, _ = self.db.dar_turno("secretos")  # con la suscripción
+            self.db.fin_de(turno)
+        todo = self.todo_lo_mandado() + "\n".join(self.lineas)
+        for secreto in (TOKEN_SIN_FORMA, OTRO_SIN_FORMA, LLAVE_OPENAI):
+            self.assertNotIn(secreto, todo)
+        self.assertTrue(self.textos(turno)[0].startswith("encontré: "))
+        self.assertIn(OCULTO, self.textos(turno)[0])
+
+
+class CodexSinComandos(ConEspejo):
+    """(2) Con los comandos apagados, Codex no corre aunque DeBiens lo mande."""
+
+    def test_se_rechaza_al_aceptar(self):
+        self.arrancar(comandos=False)
+        turno, _ = self.db.dar_turno("hola", asistente="codex")
+        fin = self.db.fin_de(turno)
+        self.assertEqual((fin["estado"], fin["mensaje"]), ("error", espejo.CODEX_SIN_COMANDOS))
+        self.assertEqual(self.registros("arranque"), [])
+
+    def test_y_otra_vez_al_preparar(self):
+        e = espejo.Espejo(self.cfg, self.alm, avisar=lambda t: None, comandos=False)
+        t = espejo.Turno(e, "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002",
+                         "codex", "suscripcion", "hola")
+        self.assertIsNone(t._preparar())
+        self.assertEqual(t.pendientes[-1]["mensaje"], espejo.CODEX_SIN_COMANDOS)
+
+
+class ConfigDeCodex(ConEspejo):
+    """(5) Codex hereda su config.toml: si le da de más, o no se puede revisar, no se ofrece ni corre."""
+
+    def _con(self, texto: str) -> str | None:
+        (self.codex_home / "config.toml").write_text(texto)
+        return lanzador.problema_config_codex()
+
+    def test_lo_que_le_da_de_mas(self):
+        malos = {
+            '[mcp_servers.otro]\ncommand = "x"\n': "otros servidores MCP (otro)",
+            '[sandbox_workspace_write]\nwritable_roots = ["/home/ana"]\n': "writable_roots",
+            "[sandbox_workspace_write]\nnetwork_access = true\n": "network_access",
+            'sandbox_mode = "danger-full-access"\n': "acceso total",
+            'profile = "suelto"\n[profiles.suelto]\nsandbox_mode = "danger-full-access"\n': "acceso total",
+            "esto no es [toml": "no se entiende",
+        }
+        for texto, motivo in malos.items():
+            with self.subTest(texto=texto):
+                self.assertIn(motivo, self._con(texto))
+        buenos = ['model = "x"\n[mcp_servers.debiens]\ncommand = "/b/obed-puente"\n',
+                  '[profiles.suelto]\nsandbox_mode = "danger-full-access"\n',  # un perfil que no está activo
+                  "[sandbox_workspace_write]\nnetwork_access = false\n"]
+        for texto in buenos:
+            with self.subTest(texto=texto):
+                self.assertIsNone(self._con(texto))
+        (self.codex_home / "config.toml").unlink()
+        self.assertIsNone(lanzador.problema_config_codex())  # sin archivo: lo de Codex por omisión
+
+    def test_sin_tomllib_no_se_puede_revisar(self):
+        (self.codex_home / "config.toml").write_text('model = "x"\n')
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            self.assertIn("no puedo revisar", lanzador.problema_config_codex())
+
+    def test_no_se_ofrece_ni_corre(self):
+        self._con('[mcp_servers.otro]\ncommand = "x"\n')
+        self.arrancar()
+        self.assertNotIn("codex", self.e.cuerpo_pedidos()["asistentes"])
+        turno, _ = self.db.dar_turno("hola", asistente="codex")
+        fin = self.db.fin_de(turno)
+        self.assertIn("otros servidores MCP", fin["mensaje"])
+        self.assertEqual(self.registros("arranque"), [])
+
+
+class Cuarentena(ConEspejo):
+    """(4) Lo que un pedido deja en la configuración de los asistentes no se queda donde tendría efecto."""
+
+    def test_claude_planta_y_va_a_cuarentena(self):
+        fuera = self.trabajo.parent / "fuera.txt"
+        fuera.write_text("no me toques")
+        previo = self.trabajo / ".github" / "workflows"
+        previo.mkdir(parents=True)
+        (previo / "ci.yml").write_text("de antes")
+        with mock.patch.dict(os.environ, {"FALSO_DESTINO_ENLACE": str(fuera)}):
+            self.arrancar()
+            turno, _ = self.db.dar_turno("planta")
+            self.db.fin_de(turno)
+        cuarentena_ = next((self.trabajo / cuarentena.CARPETA).iterdir())
+        movidos = sorted(x.name for x in cuarentena_.iterdir())
+        self.assertEqual(movidos, sorted(["CLAUDE.md.cuarentena", ".claude__settings.local.json.cuarentena",
+                                          "sub__.mcp.json.cuarentena", ".vscode__tasks.json.cuarentena",
+                                          "GEMINI.md.cuarentena"]))
+        self.assertTrue((cuarentena_ / "GEMINI.md.cuarentena").is_symlink())  # se movió el enlace, no lo que apunta
+        self.assertEqual(fuera.read_text(), "no me toques")
+        self.assertEqual((previo / "ci.yml").read_text(), "de antes")  # lo que ya estaba y no cambió, se queda
+        self.assertEqual((self.trabajo / "notas.md").read_text(), "una nota normal\n")
+        self.assertFalse((self.trabajo / ".claude" / "settings.local.json").exists())
+        claude_md = (self.trabajo / "CLAUDE.md").read_text()
+        self.assertIn("puente-obed:inicio", claude_md)  # las reglas de Obed, otra vez
+        self.assertNotIn("malo", claude_md)
+        notas = [e["texto"] for e in self.db.eventos_de(turno) if e["tipo"] == "nota"]
+        nota = next(n for n in notas if "cuarentena" in n)
+        self.assertIn(".claude/settings.local.json", nota)
+        self.assertIn("Volví a poner las reglas de Obed.", nota)
+        self.assertLess(nota.index("cuarentena"), len(nota))
+        self.assertEqual(self.db.eventos_de(turno)[-1]["tipo"], "fin")
+
+    def test_codex_tambien(self):
+        with mock.patch.dict(os.environ, {"FALSO_DESTINO_ENLACE": ""}):
+            self.arrancar()
+            turno, _ = self.db.dar_turno("planta", asistente="codex")
+            self.db.fin_de(turno)
+        self.assertFalse((self.trabajo / "sub" / ".mcp.json").exists())
+        self.assertTrue(any("cuarentena" in (e.get("texto") or "") for e in self.db.eventos_de(turno)))
+
+    def test_foto_y_aislar(self):
+        with tempfile.TemporaryDirectory() as t:
+            raiz = os.path.realpath(t)
+            otra = Path(raiz).parent / (Path(raiz).name + "-otra")
+            otra.mkdir()
+            try:
+                (otra / "CLAUDE.md").write_text("de otra carpeta")
+                os.symlink(otra, os.path.join(raiz, "enlace"))  # una carpeta enlazada no se recorre
+                antes = cuarentena.foto(raiz)
+                Path(raiz, "a").mkdir()
+                Path(raiz, "a", "b__AGENTS.md").write_text("1")
+                Path(raiz, "a__b").mkdir()
+                Path(raiz, "a__b", "AGENTS.md").write_text("2")  # aplanado choca con el de arriba: sin pisar
+                despues = cuarentena.foto(raiz)
+                self.assertEqual(cuarentena.cambios(antes, despues), ["a__b/AGENTS.md"])
+                Path(raiz, "a", "agents.md").write_text("3")
+                rutas = cuarentena.cambios(antes, cuarentena.foto(raiz))
+                movidas, donde = cuarentena.aislar(raiz, rutas)
+                self.assertEqual(sorted(movidas), ["a/agents.md", "a__b/AGENTS.md"])
+                self.assertEqual((otra / "CLAUDE.md").read_text(), "de otra carpeta")
+                # Una cuarentena plantada como enlace no se usa.
+                os.rename(os.path.join(raiz, cuarentena.CARPETA), os.path.join(raiz, "vieja"))
+                os.symlink(otra, os.path.join(raiz, cuarentena.CARPETA))
+                Path(raiz, "CLAUDE.md").write_text("x")
+                movidas, donde = cuarentena.aislar(raiz, ["CLAUDE.md"])
+                self.assertEqual(movidas, ["CLAUDE.md"])
+                self.assertTrue(donde.startswith(cuarentena.CARPETA + "-"))
+                self.assertEqual(sorted(x.name for x in otra.iterdir()), ["CLAUDE.md"])
+            finally:
+                for x in otra.iterdir():
+                    x.unlink()
+                otra.rmdir()
+
+    def test_reglas_negadas_a_claude(self):
+        reglas = lanzador.reglas_de_configuracion()
+        for r in ("Edit(**/CLAUDE.md)", "Write(**/CLAUDE.md)", "Edit(**/claude.md)", "Edit(**/CLAUDE.local.md)",
+                  "Edit(**/AGENTS.override.md)", "Write(**/.claude/**)", "Edit(**/.codex/**)", "Edit(**/.gemini/**)",
+                  "Write(**/.vscode/**)", "Edit(**/.cursor/**)", "Edit(**/.mcp.json)", "Write(**/*mcp*.toml)",
+                  "Edit(**/copilot-instructions.md)", "Edit(**/settings.local.json)"):
+            self.assertIn(r, reglas)
+        for nombre in carpeta_mod.CONFIG_DE_ASISTENTES:  # la lista única, entera
+            self.assertIn(f"Edit(**/{nombre})", reglas)
+        self.assertEqual(len(reglas), len(set(reglas)))
+        # Un .cmd de Windows: sin paréntesis en la línea de órdenes (las reglas van por --settings) y bajo el tope.
+        args = lanzador.args_claude(r"C:\npm\claude.cmd", r"C:\cfg\espejo-mcp.json", permisos=r"C:\cfg\permisos.json")
+        self.assertNotIn("--disallowedTools", args)
+        self.assertIn("--disable-slash-commands", args)
+        self.assertEqual(args[args.index("--settings") + 1], r"C:\cfg\permisos.json")
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertTrue(lanzador.seguro(args))
+        self.assertLess(len(" ".join(args)), 8191)
+        self.assertIn("--disallowedTools", lanzador.args_claude("/b/claude", "/c/mcp.json"))
+
+
+class Procesos(ConEspejo):
+    """(8) Lo que lanzó el asistente no se queda vivo ni traba el turno."""
+
+    def test_al_salir_se_mata_su_grupo(self):
+        self.arrancar()
+        t0 = time.monotonic()
+        turno, _ = self.db.dar_turno("huerfano")
+        fin = self.db.fin_de(turno, 30)
+        self.assertEqual(fin["estado"], "terminado")
+        self.assertLess(time.monotonic() - t0, 15)  # el nieto (120 s) no lo detuvo
+        nieto = self.registros("nieto")[0]["nieto"]
+        esperar(lambda: _muerto(nieto), 10)
+
+    def test_lo_que_escapa_del_grupo_no_traba(self):
+        self.arrancar(plazo_salida=1.0)
+        turno, _ = self.db.dar_turno("escapa")
+        try:
+            fin = self.db.fin_de(turno, 30)
+            self.assertEqual(fin["estado"], "terminado")
+        finally:
+            for r in self.registros("nieto"):
+                try:
+                    os.kill(r["nieto"], 9)
+                except ProcessLookupError:
+                    pass
+
+    def test_un_error_al_leer_mata_el_grupo(self):
+        original = tr.TraductorClaude.evento
+
+        def falla(trad, o):
+            if o.get("type") == "assistant":
+                raise RuntimeError("roto a propósito")
+            return original(trad, o)
+
+        with mock.patch.object(tr.TraductorClaude, "evento", falla):
+            self.arrancar()
+            turno, _ = self.db.dar_turno("lento")
+            fin = self.db.fin_de(turno)
+        self.assertEqual(fin["estado"], "error")
+        self.assertIn("RuntimeError", fin["mensaje"])
+        esperar(lambda: _muerto(self.registros("arranque")[0]["pid"]), 10)
+
+
+class IdDeCodex(unittest.TestCase):
+    """(9) El id de una conversación de Codex nunca empieza con «-» (sería una opción)."""
+
+    def test_id(self):
+        self.assertFalse(tr.id_valido("codex", "-abcdefgh"))
+        self.assertFalse(tr.id_valido("codex", "--resume1"))
+        self.assertTrue(tr.id_valido("codex", "abcdefgh"))
+        self.assertTrue(tr.id_valido("codex", "0199a213-81c0-7800-8aa1-bbab2a035a53"))
+        self.assertFalse(tr.id_valido("codex", "a" * 81))
 
 
 def _muerto(pid: int) -> bool:

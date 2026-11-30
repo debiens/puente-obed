@@ -29,10 +29,10 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
-from puente_obed import VERSION, asistentes
+from puente_obed import VERSION, asistentes, cuarentena
 from puente_obed import config as cfgmod
 from puente_obed import lanzador as lz
-from puente_obed import llavero, oauth, red
+from puente_obed import llavero, oauth, ocultar, red
 from puente_obed import traduccion as tr
 from puente_obed.candado import Candado, CandadoOcupado
 from puente_obed.carpeta import ErrorCarpeta, comprobar_raiz_guardada
@@ -63,11 +63,15 @@ SIN_ENTREGAR = "Se perdió la conexión con DeBiens y no podías ver ni detener 
 CODEX_SIN_PERMISOS = ("Con Codex no hay botones de permiso: trabaja sin preguntarte, pero sólo puede cambiar archivos "
                       "dentro de tu carpeta de trabajo (sus comandos corren en su caja de arena).")
 EMPIEZA_DE_CERO = "Tu asistente empieza sin recordar lo anterior: {}."
+CODEX_SIN_COMANDOS = ("Codex corre comandos sin preguntar y esta computadora tiene el chat sin comandos: "
+                      "obed-puente comandos si")
+NO_SE_ENSENA = "el pedido lleva algo que parece una credencial o no se puede enseñar entero"
 NEGAR = {
     "pantalla": "La persona no lo permitió desde DeBiens.",
     "sin_respuesta": "Nadie contestó este permiso en DeBiens en 15 minutos: se negó.",
     "detenido": "La persona detuvo el pedido.",
-    "largo": "El pedido es demasiado largo para enseñarlo entero en DeBiens: se negó sin preguntar.",
+    "no_se_ensena": ("El pedido lleva algo que parece una credencial o no se puede enseñar entero en DeBiens: se negó "
+                     "sin preguntar."),
     "demasiados": "Hay demasiados permisos esperando respuesta en DeBiens: se negó.",
     "error": "DeBiens no pudo preguntarle a la persona: se negó.",
     "raro": "El pedido de permiso no se entiende: se negó.",
@@ -348,7 +352,8 @@ class Turno:
 
     def _args(self, prep: dict, seguir: str | None) -> list[str]:
         if self.asistente == "claude":
-            return lz.args_claude(prep["exe"], prep["mcp"], seguir, reglas=prep.get("reglas"), comandos=self.e.comandos)
+            return lz.args_claude(prep["exe"], prep["mcp"], seguir, reglas=prep.get("reglas"), comandos=self.e.comandos,
+                                  permisos=prep.get("permisos"))
         return lz.args_codex(prep["exe"], prep["carpeta"], seguir)
 
     def _preparar(self) -> dict | None:
@@ -374,6 +379,11 @@ class Turno:
             self._fallar(f"No encontré {nombre} en esta computadora. Instálalo, abre una sesión con tu cuenta en la "
                          f"terminal («{self.asistente}») y vuelve a intentarlo.")
             return None
+        problema = self.e.problema_codex() if self.asistente == "codex" else None
+        if problema:  # otra vez aquí: la configuración pudo cambiar desde que se aceptó el pedido
+            self._fallar(problema)
+            return None
+        self.e.cargar_secretos()
         if self.manera not in MANERAS:  # otra manera: se niega
             self._fallar("Esa manera de usar a tu asistente no se acepta en esta computadora.")
             return None
@@ -406,6 +416,7 @@ class Turno:
             try:
                 prep["mcp"] = str(lz.escribir_mcp_config(self.e.comando_puente()))
                 prep["reglas"] = str(lz.escribir_reglas(str(carpeta)))
+                prep["permisos"] = str(lz.escribir_permisos())
             except OSError as e:
                 self._fallar(f"No pude preparar las herramientas de DeBiens para {nombre} ({type(e).__name__}).")
                 return None
@@ -424,6 +435,7 @@ class Turno:
             self.emitir(tr.nota(prep["nota"]))
         if self.asistente == "codex" and not prep["seguir"]:
             self.emitir(tr.nota(CODEX_SIN_PERMISOS))
+        antes = cuarentena.foto(prep["carpeta"])  # la configuración de asistentes que había antes del pedido
         with self.cerrojo:
             if self.detenido:
                 proc = None
@@ -439,6 +451,36 @@ class Turno:
         if proc is None:
             self.emitir(self._fin_detenido() if self.detenido else tr.fin_error(error))
             return None
+        try:
+            codigo = self._leer(proc, prep, trad)
+        finally:
+            # Pase lo que pase (también un error aquí dentro), el asistente y todo su grupo terminan, y se revisa lo
+            # que dejó en la configuración de los asistentes.
+            if proc.vivo():
+                proc.matar()
+                proc.esperar(5)
+            self.e.resolver_permisos(self, "negar", "detenido")
+            self._revisar_cuarentena(prep["carpeta"], antes)
+            final_stderr = proc.final_stderr()
+            proc.cerrar()
+        # Se oculta TODO lo que quedó de stderr y después se toma su final (un recorte no deja medio secreto).
+        stderr = self.e.oc(tr.limpiar(final_stderr))
+        if self.asistente == "claude" and re.search(r"unknown option|unrecognized option", stderr, re.I) \
+                and re.search(r"--(restricted|tools|append-system-prompt-file|disable-slash-commands|settings|"
+                              r"disallowedTools)", stderr):
+            # Un Claude Code anterior al modo restringido: no se lanza sin él (es el candado de la carpeta).
+            stderr = ("Tu Claude Code es anterior al que pide el Puente de Obed (le falta el modo restringido). "
+                      "Actualízalo («claude update») y vuelve a intentarlo.")
+        if self.cerrado:
+            return None
+        if prep["seguir"] and not trad.arranco and not self.detenido:
+            return "de_cero"  # el asistente no arrancó al seguir la conversación: otra vez, desde cero
+        for ev in trad.cierre(detenido=self.detenido, mensaje_detenido=self.mensaje_detenido,
+                              segundos=time.monotonic() - self.t0, stderr=stderr, codigo=codigo):
+            self.emitir(ev)
+        return None
+
+    def _leer(self, proc: lz.Proceso, prep: dict, trad) -> int | None:
         if self.asistente == "claude":
             mensaje = {"type": "user", "message": {"role": "user", "content": tr.limpiar(self.texto)}}
             proc.escribir_en_hilo((json.dumps(mensaje, ensure_ascii=True) + "\n").encode("ascii"), cerrar=False)
@@ -446,7 +488,7 @@ class Turno:
             proc.escribir_en_hilo(tr.limpiar(self.texto).encode("utf-8"), cerrar=True)
         guardado = None
         avisado_grande = False
-        for linea in proc.renglones():
+        for linea in proc.renglones(self.e.plazo_salida):
             if self.cerrado:
                 continue  # olvidado: se vacía el tubo sin mandar nada
             if linea is None:
@@ -474,23 +516,34 @@ class Turno:
         if codigo is None:
             proc.matar()
             codigo = proc.esperar(5)
-        self.e.resolver_permisos(self, "negar", "detenido")
-        # Se oculta TODO lo que quedó de stderr y después se toma su final (un recorte no deja medio secreto).
-        stderr = self.e.oc(tr.limpiar(proc.final_stderr()))
-        if self.asistente == "claude" and re.search(r"unknown option|unrecognized option", stderr, re.I) \
-                and re.search(r"--(restricted|tools|append-system-prompt-file)", stderr):
-            # Un Claude Code anterior al modo restringido: no se lanza sin él (es el candado de la carpeta).
-            stderr = ("Tu Claude Code es anterior al que pide el Puente de Obed (le falta el modo restringido). "
-                      "Actualízalo («claude update») y vuelve a intentarlo.")
-        proc.cerrar()
-        if self.cerrado:
-            return None
-        if prep["seguir"] and not trad.arranco and not self.detenido:
-            return "de_cero"  # el asistente no arrancó al seguir la conversación: otra vez, desde cero
-        for ev in trad.cierre(detenido=self.detenido, mensaje_detenido=self.mensaje_detenido,
-                              segundos=time.monotonic() - self.t0, stderr=stderr, codigo=codigo):
-            self.emitir(ev)
-        return None
+        return codigo
+
+    def _revisar_cuarentena(self, carpeta: str, antes: cuarentena.Foto) -> None:
+        """Lo que el pedido dejó o cambió en la configuración de los asistentes, a `.puente-obed-cuarentena/<fecha>/`
+        (con una nota en DeBiens); y si eran reglas, el bloque de Obed otra vez."""
+        try:
+            despues = cuarentena.foto(carpeta)
+            movidas, donde = cuarentena.aislar(carpeta, cuarentena.cambios(antes, despues))
+        except OSError as e:
+            self.e.avisar(f"  No pude revisar la configuración de asistentes en la carpeta ({type(e).__name__}).")
+            self.emitir(tr.nota("No pude revisar si tu asistente cambió la configuración de los asistentes en la "
+                                "carpeta de trabajo."))
+            return
+        if not (antes.completa and despues.completa):
+            self.emitir(tr.nota("Tu carpeta de trabajo es muy grande: no pude revisar toda la configuración de "
+                                "asistentes que hay en ella."))
+        if not movidas:
+            return
+        texto = ("Tu asistente creó o cambió configuración de asistentes en la carpeta de trabajo; la moví a "
+                 f"{donde}/ (ahí no tiene efecto): " + ", ".join(movidas) + ".")
+        if cuarentena.tocan_reglas(movidas):
+            try:
+                asistentes.poner_reglas(Path(carpeta))
+                texto += " Volví a poner las reglas de Obed."
+            except Exception:  # sin reglas en la carpeta el turno igual cierra (las del chat van aparte)
+                texto += " No pude volver a poner las reglas de Obed: «obed-puente carpeta» las pone."
+        self.e.avisar("  Cuarentena: " + tr.para_terminal(", ".join(movidas), 160) + f" → {donde}/")
+        self.emitir(tr.nota(texto))
 
     # Los permisos (sólo Claude Code los pide).
     def _control(self, proc: lz.Proceso, o: dict) -> None:
@@ -568,8 +621,10 @@ class Espejo:
                  intervalo_lote: float = 1.5, espera_permiso: float = 15 * 60 + 30, gracia_detener: float = 5.0,
                  espera_apagado: float = 60.0, espera_rechazo: float = 60.0, tiempo_pedidos: float = 40.0,
                  max_turnos: int = 2, tope_sin_entregar: float = 300.0, cache_llaves: float = 300.0,
-                 comandos: bool = True, max_inactivo: float | None = None, marca_parar: Path | None = None) -> None:
+                 comandos: bool = True, max_inactivo: float | None = None, marca_parar: Path | None = None,
+                 plazo_salida: float = 10.0) -> None:
         self.cfg = cfg
+        self.plazo_salida = plazo_salida  # tras salir el asistente, cuánto se espera a que alguien suelte su salida
         # (en segundo plano) se cierra solo tras `max_inactivo` segundos sin pedidos, o si aparece `marca_parar`
         # (`obed-puente espejo --parar`): un chat que nadie usa no se queda escuchando para siempre.
         self.max_inactivo = max_inactivo
@@ -624,6 +679,25 @@ class Espejo:
             self._avisos.add(clave)
             self.avisar(texto)
 
+    def problema_codex(self) -> str | None:
+        """Por qué Codex no se usa desde el chat en esta computadora, o None. Codex no pregunta antes de correr un
+        comando: sin comandos encendidos, no; y con una configuración suya que le da de más, tampoco."""
+        if not self.comandos:
+            return CODEX_SIN_COMANDOS
+        return lz.problema_config_codex()
+
+    def cargar_secretos(self) -> None:
+        """Al empezar cada turno, los valores EXACTOS que nunca salen: las sesiones de los asistentes en esta
+        computadora y las llaves guardadas con `obed-puente llave` (aunque el turno sea con la suscripción). No se
+        imprimen ni se mandan: sólo se buscan (en un evento se ocultan; en un permiso, hacen que se niegue)."""
+        for v in ocultar.valores_de_sesiones():
+            self.oc.agregar(v)
+        for proveedor in llavero.PROVEEDORES:
+            try:
+                self.oc.agregar(self.almacen.leer_llave(proveedor))
+            except llavero.SinLlavero:
+                pass
+
     def comando_puente(self) -> list[str]:
         if self._comando is None:
             self._comando = asistentes.comando_puente()
@@ -656,7 +730,8 @@ class Espejo:
             vivos = [t for t in self.turnos.values() if not t.cerrado and not t.rechazado]
             corriendo = [t.id for t in vivos][:MAX_ACEPTADOS]
             esperando = list(self.permisos)[:MAX_ESPERANDO]
-        return {"version": VERSION, "asistentes": [a for a in ASISTENTES if self.buscar(a) and (self.comandos or a != "codex")],
+        return {"version": VERSION,
+                "asistentes": [a for a in ASISTENTES if self.buscar(a) and (a != "codex" or not self.problema_codex())],
                 "comandos": self.comandos,
                 "carpeta": self._hay_carpeta(), "llaves_api": self._llaves_api(), "corriendo": corriendo,
                 "esperando": esperando, "saliendo": saliendo}
@@ -768,6 +843,8 @@ class Espejo:
                 problema = "El pedido llegó vacío."
             elif len(texto) > TOPE_PEDIDO:
                 problema = "El pedido pasa de 8,000 letras."
+            elif asistente == "codex" and self.problema_codex():
+                problema = self.problema_codex()
             elif len([v for v in self.turnos.values() if not v.cerrado and not v.rechazado]) >= MAX_ACEPTADOS:
                 problema = (f"Esta computadora ya tiene {MAX_ACEPTADOS} pedidos en curso: espera a que termine "
                             "alguno.")
@@ -832,14 +909,18 @@ class Espejo:
     def pedir_permiso(self, t: Turno, nombre: str, entrada: dict, motivo: str | None) -> tuple[str, str]:
         if t.detenido or t.cerrado:
             return "negar", "detenido"
+        # ★ Lo que la persona aprueba tiene que ser LO QUE CORRE: en un permiso no se oculta nada. Si el pedido lleva
+        #   algo que el puente reconoce como credencial (o un valor que conoce), algo que no se ve en pantalla, o no cabe
+        #   entero, no se pregunta: se niega aquí.
         detalle = tr.detalle_pedido(nombre, entrada)
-        if len(detalle) > TOPE_DETALLE_PERMISO:
-            self.avisar("  Permiso negado sin preguntar: el pedido es demasiado largo para enseñarlo entero.")
-            return "negar", "largo"
         descripcion = tr.describir(nombre, entrada, t.carpeta)
-        cuerpo = {"turno": t.id, "herramienta": tr.recortar(self.oc(tr.limpiar(nombre)), 100),
-                  "descripcion": tr.recortar(self.oc(tr.limpiar(descripcion)), 300),
-                  "detalle": tr.recortar(self.oc(tr.limpiar(detalle), largas=False), TOPE_DETALLE_PERMISO),
+        if len(detalle) > TOPE_DETALLE_PERMISO or not all(
+                tr.se_ensena_entero(x) and self.oc(x, largas=False) == x for x in (nombre, descripcion, detalle)):
+            self.avisar(f"  Permiso negado sin preguntar: {NO_SE_ENSENA}.")
+            return "negar", "no_se_ensena"
+        cuerpo = {"turno": t.id, "herramienta": tr.recortar(nombre, 100),
+                  "descripcion": tr.recortar(descripcion, 300),  # la línea corta; el pedido entero va en `detalle`
+                  "detalle": detalle,
                   "motivo": tr.recortar(self.oc(tr.limpiar(motivo)), 1_000) if motivo else None,
                   "huella": tr.huella(nombre, entrada)}
         with self.cerrojo:  # el lugar se aparta ANTES de preguntar: `esperando` nunca pasa de 20
@@ -858,7 +939,7 @@ class Espejo:
         with t.cerrojo:
             t.urgente = True  # que el paso llegue a DeBiens junto con su permiso
         self.avisar_cartero()
-        self.avisar(f"  ? Pide permiso: {tr.para_terminal(self.oc(descripcion), 120)} (contesta en la ventana de "
+        self.avisar(f"  ? Pide permiso: {tr.para_terminal(descripcion, 120)} (contesta en la ventana de "
                     "Obed)")
         try:
             estado, d = self.cliente.post(RUTA_PERMISOS, cuerpo)
