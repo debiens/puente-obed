@@ -247,13 +247,16 @@ class AlmacenArchivo(Almacen):
             return {}
         if os.path.islink(r):
             raise SinLlavero("El archivo de la credencial es un enlace; no lo sigo. Bórralo y vuelve a conectar.")
-        if os.name == "posix" and st.st_mode & 0o077:
+        if os.name == "posix" and st.st_mode & 0o077 and stat.S_ISREG(st.st_mode):
             try:
                 os.chmod(r, 0o600)
             except OSError:
                 pass
         try:
-            d = json.loads(r.read_text(encoding="utf-8"))
+            d = json.loads(cfgmod.leer_seguro(r, 1_000_000).decode("utf-8"))
+        except cfgmod.ArchivoRaro:
+            raise SinLlavero("El archivo de la credencial no es un archivo normal; no lo sigo. Bórralo y vuelve a "
+                             "conectar.") from None
         except (OSError, ValueError):
             return {}
         return d if isinstance(d, dict) else {}

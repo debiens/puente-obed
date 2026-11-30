@@ -53,6 +53,7 @@ MAX_ACEPTADOS = 4      # `corriendo` ≤ 4: los que corren y los que esperan su 
 MAX_ESPERANDO = 20     # `esperando` ≤ 20
 TOPE_PEDIDO = 8_000
 TOPE_DETALLE_PERMISO = 20_000
+CACHE_CODEX = 10.0     # segundos que vale lo revisado de la configuración de Codex para lo que se dice en cada espera
 MAX_PENDIENTES = 2_000  # eventos sin poder entregar: más que esto, se detiene al asistente (no crece sin fin)
 
 ELIGE_CARPETA = "Elige la carpeta de trabajo: obed-puente carpeta"
@@ -67,8 +68,10 @@ CODEX_SIN_COMANDOS = ("Codex corre comandos sin preguntar y esta computadora tie
                       "obed-puente comandos si")
 NO_SE_ENSENA = "el pedido lleva algo que parece una credencial o no se puede enseñar entero"
 FOTO_INCOMPLETA = ("Tu carpeta de trabajo no se pudo revisar entera (tiene más de 100,000 archivos y carpetas o más de 24 "
-                   "niveles, o una carpeta que no se deja leer o que cambió mientras se revisaba). Por seguridad, el chat "
-                   "no corre pedidos hasta que la ordenes o elijas otra más chica («obed-puente carpeta»).")
+                   "niveles, o una carpeta que no se deja leer o que cambió mientras se revisaba). Revisé la raíz y .git "
+                   "sin recorrerla, pero puede haber configuración nueva de asistentes activa en lo demás. Por "
+                   "seguridad, el chat no corre pedidos hasta que la ordenes o elijas otra más chica («obed-puente "
+                   "carpeta»).")
 NO_PUDE_AISLAR = ("No pude poner en cuarentena {} (una carpeta del camino dejó de serlo, o no se pudo mover). Por "
                   "seguridad, el chat no corre pedidos hasta que lo revises en la carpeta de trabajo.")
 DESDE_EL_ULTIMO = ("Desde el último pedido, algo (un pedido que no terminó, un programa o tú) creó o cambió configuración "
@@ -159,9 +162,7 @@ class MapaSesiones:
 
     def _leer(self) -> dict:
         try:
-            if self.ruta.is_symlink():
-                return {}
-            d = json.loads(self.ruta.read_text(encoding="utf-8"))
+            d = json.loads(cfgmod.leer_seguro(self.ruta, 5_000_000).decode("utf-8"))
         except (OSError, ValueError, RecursionError, UnicodeDecodeError):
             return {}
         if not isinstance(d, dict):
@@ -217,9 +218,7 @@ class FotosGuardadas:
 
     def _todo(self) -> dict:
         try:
-            if self.ruta.is_symlink():
-                return {}
-            d = json.loads(self.ruta.read_text(encoding="utf-8"))
+            d = json.loads(cfgmod.leer_seguro(self.ruta, 50_000_000).decode("utf-8"))
         except (OSError, ValueError, RecursionError, UnicodeDecodeError):
             return {}
         return d if isinstance(d, dict) else {}
@@ -453,7 +452,7 @@ class Turno:
             self._fallar(f"No encontré {nombre} en esta computadora. Instálalo, abre una sesión con tu cuenta en la "
                          f"terminal («{self.asistente}») y vuelve a intentarlo.")
             return None
-        problema = self.e.problema_codex() if self.asistente == "codex" else None
+        problema = self.e.problema_codex(fresco=True) if self.asistente == "codex" else None
         if problema:  # otra vez aquí: la configuración pudo cambiar desde que se aceptó el pedido
             self._fallar(problema)
             return None
@@ -723,6 +722,7 @@ class Espejo:
         self.fotos = FotosGuardadas(cfgmod.carpeta_config() / "espejo-fotos.json")
         self._cerrojos_carpeta: dict[str, threading.Lock] = {}
         self._notas_pendientes: list[str] = []
+        self._codex_cache: tuple[float, str | None] = (-1e18, None)
         self._avisar = avisar or (lambda t: print(t, flush=True))
         self._comando = comando
         self.buscar = buscar
@@ -778,34 +778,57 @@ class Espejo:
                         ) -> tuple[cuarentena.Foto | None, str | None, str | None]:
         """Compara la carpeta con `base` y pone en cuarentena lo que nació o cambió en la configuración de los
         asistentes. Devuelve (la foto de después, la nota para DeBiens, el problema que impide seguir). Sin `base` (la
-        primera vez en esta carpeta), lo que hay se toma como está."""
+        primera vez en esta carpeta), lo que hay se toma como está. Si la carpeta no se puede recorrer entera, igual se
+        aísla lo que cambió en la raíz y en `.git` (con un `stat` directo, sin listar) y no se sigue."""
         ahora = cuarentena.foto(carpeta)
         if not ahora.completa:
-            return None, None, FOTO_INCOMPLETA
+            nota = None
+            if base is not None:
+                parcial = cuarentena.foto_parcial(carpeta)
+                nota, _, _ = self._aislar(carpeta, cuarentena.cambios_parciales(base, parcial), parcial, quien)
+            return None, nota, FOTO_INCOMPLETA
         rutas = cuarentena.cambios(base, ahora) if base is not None else []
         if not rutas:
             return ahora, None, None
-        try:
-            movidas, donde, saltadas = cuarentena.aislar(carpeta, rutas)
-        except OSError:  # ni la carpeta de cuarentena se pudo hacer (o abrir la de trabajo): nada se movió
-            movidas, donde, saltadas = [], None, rutas
-        nota = None
-        if movidas:
-            nota = f"{quien}; la moví a {donde}/ (ahí no tiene efecto): " + ", ".join(movidas) + "."
-            if cuarentena.tocan_reglas(movidas):
-                try:
-                    asistentes.poner_reglas(Path(carpeta))
-                    nota += " Volví a poner las reglas de Obed."
-                except Exception:  # sin reglas en la carpeta igual se sigue (las del chat van aparte)
-                    nota += " No pude volver a poner las reglas de Obed: «obed-puente carpeta» las pone."
-            self.avisar("  Cuarentena: " + tr.para_terminal(", ".join(movidas), 160) + f" → {donde}/")
+        nota, movidas, saltadas = self._aislar(carpeta, rutas, ahora, quien)
         if saltadas:
             # Los nombres vienen de la carpeta (los pone cualquiera): sin controles, que también van a la terminal.
             return None, nota, NO_PUDE_AISLAR.format(tr.para_terminal(", ".join(saltadas[:10]), 300))
         despues = cuarentena.foto(carpeta)
         if not despues.completa:
             return None, nota, FOTO_INCOMPLETA
-        return despues, nota, None
+        # Lo que se movió y ya volvió a aparecer (entre el movimiento y esta foto) no entra a la línea base como
+        # bueno: la siguiente revisión lo vuelve a ver.
+        return cuarentena.base_sin(despues, base, [r for r in movidas if r in despues.entradas]), nota, None
+
+    def _aislar(self, carpeta: str, rutas: list[str], foto: cuarentena.Foto, quien: str
+                ) -> tuple[str | None, list[str], list[str]]:
+        """(la nota, lo que se movió, lo que no se pudo mover). Un `.git/config` que sólo cambió en claves que no hacen
+        correr nada (remotos, ramas, datos de usuario) se deja en su lugar: moverlo dejaría el repositorio sin remotos."""
+        aceptadas = [r for r in rutas if cuarentena.es_git_config(r)
+                     and cuarentena.git_config_aceptable(carpeta, r, foto.entradas.get(r))]
+        rutas = [r for r in rutas if r not in aceptadas]
+        movidas, donde, saltadas = [], None, []
+        if rutas:
+            try:
+                movidas, donde, saltadas = cuarentena.aislar(carpeta, rutas)
+            except OSError:  # ni la carpeta de cuarentena se pudo hacer (o abrir la de trabajo): nada se movió
+                movidas, donde, saltadas = [], None, rutas
+        partes = []
+        if movidas:
+            texto = f"{quien}; la moví a {donde}/ (ahí no tiene efecto): " + ", ".join(movidas) + "."
+            if cuarentena.tocan_reglas(movidas):
+                try:
+                    asistentes.poner_reglas(Path(carpeta))
+                    texto += " Volví a poner las reglas de Obed."
+                except Exception:  # sin reglas en la carpeta igual se sigue (las del chat van aparte)
+                    texto += " No pude volver a poner las reglas de Obed: «obed-puente carpeta» las pone."
+            partes.append(texto)
+            self.avisar("  Cuarentena: " + tr.para_terminal(", ".join(movidas), 160) + f" → {donde}/")
+        if aceptadas:
+            partes.append("Cambió " + ", ".join(aceptadas) + " (sólo remotos, ramas o datos de usuario de git, que no "
+                          "corren nada): lo dejé en su lugar.")
+        return (" ".join(partes) or None), movidas, saltadas
 
     def revisar_al_arrancar(self) -> None:
         """Al abrir el chat: lo que cambió en la carpeta desde la última línea base (por ejemplo, el puente se cayó a
@@ -829,16 +852,23 @@ class Espejo:
             else:
                 self.fotos.guardar(carpeta, ahora)
 
-    def problema_codex(self) -> str | None:
+    def problema_codex(self, *, fresco: bool = False) -> str | None:
         """Por qué Codex no se usa desde el chat en esta computadora, o None. Codex no pregunta antes de correr un
-        comando: sin comandos encendidos, no; y con una configuración suya que le da de más, tampoco."""
+        comando: sin comandos encendidos, no; y con una configuración suya que le da de más, tampoco. Lo que se le dice
+        a DeBiens en cada espera usa lo revisado hace menos de `CACHE_CODEX` segundos; al aceptar y al preparar un
+        pedido se revisa de nuevo (`fresco`)."""
         if not self.comandos:
             return CODEX_SIN_COMANDOS
+        cuando, valor = self._codex_cache
+        if not fresco and time.monotonic() - cuando < CACHE_CODEX:
+            return valor
         try:
             carpeta = cfgmod.leer_config().carpeta
         except cfgmod.ErrorConfig:
             carpeta = None
-        return lz.problema_config_codex(carpeta=carpeta)
+        valor = lz.problema_config_codex(carpeta=carpeta)
+        self._codex_cache = (time.monotonic(), valor)
+        return valor
 
     def cargar_secretos(self) -> None:
         """Al empezar cada turno, los valores EXACTOS que nunca salen: las sesiones de los asistentes en esta
@@ -997,8 +1027,8 @@ class Espejo:
                 problema = "El pedido llegó vacío."
             elif len(texto) > TOPE_PEDIDO:
                 problema = "El pedido pasa de 8,000 letras."
-            elif asistente == "codex" and self.problema_codex():
-                problema = self.problema_codex()
+            elif asistente == "codex" and (problema_codex := self.problema_codex(fresco=True)):
+                problema = problema_codex
             elif len([v for v in self.turnos.values() if not v.cerrado and not v.rechazado]) >= MAX_ACEPTADOS:
                 problema = (f"Esta computadora ya tiene {MAX_ACEPTADOS} pedidos en curso: espera a que termine "
                             "alguno.")
@@ -1344,7 +1374,9 @@ def avisar_en_bitacora(ruta: Path | None = None) -> Callable[[str], object]:
     def avisar(texto: str) -> None:
         linea = time.strftime("%Y-%m-%d %H:%M:%S ") + tr.para_terminal(texto, 400) + "\n"
         try:
-            fd = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            # Sin seguir un enlace y sin quedarse esperando si alguien puso una tubería en su lugar.
+            fd = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0), 0o600)
             try:
                 os.write(fd, linea.encode("utf-8", "replace"))
             finally:

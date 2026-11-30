@@ -7,11 +7,13 @@ Nunca guarda un token: eso va en `llavero.py`.
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
 import re
 import socket
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -25,6 +27,54 @@ NOMBRE_MCP = "debiens"
 
 class ErrorConfig(ValueError):
     """Un dato de la configuración que no se acepta (el texto ya va en español, para la persona)."""
+
+
+class ArchivoRaro(OSError):
+    """Un archivo de configuración que no se lee: es un enlace, no es un archivo normal (una tubería, un dispositivo) o
+    pasa del tope. El texto ya va en español."""
+
+
+_LEER = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+
+
+def leer_seguro(ruta: str | os.PathLike, tope: int = 1_000_000, *, dir_fd: int | None = None) -> bytes:
+    """Lee un archivo de configuración que un asistente pudo haber plantado, sin que eso cuelgue ni tumbe al puente:
+    no sigue un enlace en el último componente (`O_NOFOLLOW`), no se queda esperando en una tubería (`O_NONBLOCK`), exige
+    un archivo normal (`fstat`) y lee con tope. `FileNotFoundError` si no existe; `ArchivoRaro` si no se lee."""
+    if os.name == "nt":  # pragma: no cover - Windows: sin O_NOFOLLOW; se mira antes que no sea un enlace o unión
+        from puente_obed.windows import es_enlace_windows
+
+        st = os.lstat(ruta)
+        if stat.S_ISLNK(st.st_mode) or es_enlace_windows(getattr(st, "st_file_attributes", 0),
+                                                         getattr(st, "st_reparse_tag", 0)):
+            raise ArchivoRaro(f"{os.fspath(ruta)} es un enlace")
+        fd = os.open(ruta, _LEER)
+    else:
+        try:
+            fd = os.open(ruta, _LEER, dir_fd=dir_fd)
+        except OSError as e:
+            if e.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1), getattr(errno, "EFTYPE", -1)):
+                raise ArchivoRaro(f"{os.fspath(ruta)} es un enlace") from None
+            raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ArchivoRaro(f"{os.fspath(ruta)} no es un archivo normal")
+        if st.st_size > tope:
+            raise ArchivoRaro(f"{os.fspath(ruta)} es demasiado grande")
+        partes, total = [], 0
+        while total <= tope:
+            b = os.read(fd, min(65536, tope + 1 - total))
+            if not b:
+                break
+            partes.append(b)
+            total += len(b)
+        if total > tope:
+            raise ArchivoRaro(f"{os.fspath(ruta)} es demasiado grande")
+        return b"".join(partes)
+    finally:
+        os.close(fd)
 
 
 def carpeta_config() -> Path:
@@ -134,10 +184,10 @@ def ruta_config() -> Path:
 def leer_config() -> Config:
     r = ruta_config()
     try:
-        datos = json.loads(r.read_text(encoding="utf-8"))
+        datos = json.loads(leer_seguro(r).decode("utf-8"))
     except FileNotFoundError:
         return Config()
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # también un enlace o una tubería en su lugar: no se sigue ni se espera
         raise ErrorConfig(f"No pude leer la configuración ({r}). Vuelve a correr «obed-puente instalar».")
     if not isinstance(datos, dict):
         return Config()

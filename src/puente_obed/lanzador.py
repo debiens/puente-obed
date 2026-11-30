@@ -90,25 +90,17 @@ def escribir_reglas(carpeta: str) -> Path:
     return destino
 
 
-def _grafias(nombre: str) -> list[str]:
-    """La lista única va en minúsculas; las instrucciones se escriben con su raíz en mayúsculas (CLAUDE.md,
-    CLAUDE.local.md, AGENTS.override.md): las dos grafías."""
-    if nombre.endswith(".md") and not nombre.startswith(".") and nombre != "copilot-instructions.md":
-        partes = nombre.split(".")
-        return [nombre, ".".join([partes[0].upper(), *partes[1:]])]
-    return [nombre]
-
-
 def reglas_de_configuracion() -> list[str]:
     """Las reglas `Edit(…)` y `Write(…)` que le niegan a Claude Code tocar, en cualquier nivel de la carpeta, la
     configuración y las instrucciones de los asistentes: la LISTA ÚNICA de `carpeta.py` (la misma que niegan las
     herramientas de carpeta), sus carpetas por dentro y los .json/.jsonc/.toml con «mcp» en el nombre. Las rutas sin
     «/» al principio son relativas a la carpeta de trabajo. Lo que se escape por otra grafía lo atrapa la cuarentena."""
     from puente_obed.carpeta import CONFIG_DE_ASISTENTES
+    from puente_obed.cuarentena import grafias
 
     patrones: list[str] = []
     for nombre in sorted(CONFIG_DE_ASISTENTES):
-        for g in _grafias(nombre):
+        for g in grafias(nombre):
             patrones.append(f"**/{g}")
         if nombre.startswith(".") and "." not in nombre[1:]:
             patrones.append(f"**/{nombre}/**")  # .claude, .codex, .vscode…: todo lo de dentro
@@ -189,22 +181,56 @@ def problema_config_codex(ruta: Path | None = None, carpeta: str | os.PathLike |
     (`<carpeta de trabajo>/.codex/config.toml`) aunque lo lance el puente. Si en alguna le dan más de lo que el chat
     permite —otros servidores MCP, más carpetas para escribir, internet para sus comandos, acceso total— o no se puede
     revisar, Codex no se usa desde el chat. None si todo está bien (o si no hay archivos)."""
-    rutas = [ruta or asistentes.ruta_codex()]
-    if carpeta:
-        rutas.append(Path(carpeta) / ".codex" / "config.toml")
-    for r in rutas:
-        problema = _problema_un_config_codex(r)
-        if problema:
-            return problema
-    return None
+    ruta = ruta or asistentes.ruta_codex()
+    problema = _problema_un_config_codex(ruta, lambda: cfgmod.leer_seguro(ruta, TOPE_CONFIG_CODEX))
+    if problema or not carpeta:
+        return problema
+    return _problema_un_config_codex(Path(carpeta) / ".codex" / "config.toml",
+                                     lambda: _leer_config_del_proyecto(str(carpeta)))
 
 
-def _problema_un_config_codex(ruta: Path) -> str | None:
+# ★ Estos archivos los puede plantar un asistente (el del proyecto, en la carpeta de trabajo): se leen sin seguir un
+#   enlace, sin quedarse colgados en una tubería y con tope. Lo que no se lee así es razón para NO ofrecer Codex.
+TOPE_CONFIG_CODEX = 256_000
+
+
+def _leer_config_del_proyecto(carpeta: str) -> bytes:
+    """`<carpeta>/.codex/config.toml`, abriendo la carpeta y `.codex` por descriptor desde «/» sin seguir enlaces (en
+    Windows, por ruta y mirando antes que `.codex` no sea un enlace o una unión)."""
+    from puente_obed import cuarentena
+
+    if not cuarentena.POR_DESCRIPTORES:  # pragma: no cover - Windows
+        from puente_obed.carpeta import es_enlace
+
+        st = os.lstat(os.path.join(carpeta, ".codex"))
+        if es_enlace(st):
+            raise cfgmod.ArchivoRaro(".codex es un enlace")
+        return cfgmod.leer_seguro(os.path.join(carpeta, ".codex", "config.toml"), TOPE_CONFIG_CODEX)
+    rfd = cuarentena.abrir_raiz(carpeta)
+    try:
+        try:
+            cfd = os.open(".codex", cuarentena._DIR, dir_fd=rfd)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            raise cfgmod.ArchivoRaro(".codex es un enlace o no es una carpeta") from None
+        try:
+            return cfgmod.leer_seguro("config.toml", TOPE_CONFIG_CODEX, dir_fd=cfd)
+        finally:
+            os.close(cfd)
+    finally:
+        os.close(rfd)
+
+
+def _problema_un_config_codex(ruta: Path, leer) -> str | None:
     donde = cfgmod.casa_corta(ruta)
     try:
-        texto = ruta.read_text(encoding="utf-8")
+        texto = leer().decode("utf-8")
     except FileNotFoundError:
         return None
+    except cfgmod.ArchivoRaro:
+        return (f"Codex no se usa desde el chat: su configuración ({donde}) es un enlace, no es un archivo normal o es "
+                "demasiado grande.")
     except (OSError, UnicodeDecodeError):
         return f"Codex no se usa desde el chat: no pude leer su configuración ({donde})."
     try:

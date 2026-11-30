@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from puente_obed.config import NOMBRE_MCP, escribir_atomico
+from puente_obed.config import NOMBRE_MCP, escribir_atomico, leer_seguro
 
 ASISTENTES = [
     ("claude", "Claude Code"),
@@ -133,10 +133,8 @@ def existente_claude_archivo(ruta: Path | None = None) -> tuple[bool, str | None
     """Sólo LEE el archivo de Claude Code (sin correr nada ni conectarse a nada): (se pudo leer, el «debiens» del
     ámbito de usuario como texto o None)."""
     ruta = ruta or ruta_claude_json()
-    try:
-        if ruta.stat().st_size > 50_000_000:
-            return False, None
-        datos = json.loads(ruta.read_text(encoding="utf-8"))
+    try:  # sin colgarse en una tubería ni seguir un enlace al final
+        datos = json.loads(leer_seguro(ruta, 50_000_000).decode("utf-8"))
     except FileNotFoundError:
         return True, None
     except (OSError, ValueError, RecursionError, UnicodeDecodeError):
@@ -172,7 +170,7 @@ def existente_codex(ruta: Path | None = None) -> str | None:
     es el puente): se pregunta antes de tocarlo."""
     ruta = ruta or ruta_codex()
     try:
-        texto = ruta.read_text(encoding="utf-8")
+        texto = leer_seguro(ruta, 1_000_000).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     try:
@@ -255,7 +253,7 @@ def registrar_gemini(comando: list[str], carpeta_config: str, *, ensayo: bool = 
         return False, f"{ruta} es un enlace; no lo toco. Agrega el servidor a mano."
     if ruta.exists():
         try:
-            datos = json.loads(ruta.read_text(encoding="utf-8") or "{}")
+            datos = json.loads(leer_seguro(ruta, 5_000_000).decode("utf-8") or "{}")
         except (OSError, ValueError, RecursionError):
             return False, f"{ruta} no es un JSON que pueda leer; no lo toco. Agrega el servidor a mano."
         if not isinstance(datos, dict):

@@ -26,9 +26,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import threading
 from pathlib import Path
+
+from puente_obed.config import leer_seguro
 
 OCULTO = "‹oculto›"
 
@@ -125,11 +126,8 @@ def valores_de_sesiones(rutas: list[Path] | None = None) -> list[str]:
     Lo que no se puede leer (no existe, no es un archivo normal, es enorme o no es JSON) se salta."""
     valores: list[str] = []
     for ruta in rutas if rutas is not None else rutas_de_sesiones():
-        try:
-            st = os.lstat(ruta)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > TOPE_ARCHIVO_SESION:
-                continue
-            datos = json.loads(Path(ruta).read_text(encoding="utf-8"))
+        try:  # sin seguir un enlace, sin colgarse en una tubería y con tope (lo pudo plantar un asistente)
+            datos = json.loads(leer_seguro(ruta, TOPE_ARCHIVO_SESION).decode("utf-8"))
         except (OSError, ValueError, RecursionError, UnicodeDecodeError):
             continue
         pila = [datos]

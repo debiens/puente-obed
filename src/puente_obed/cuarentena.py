@@ -27,11 +27,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import time
 from dataclasses import dataclass, field
 
-from puente_obed.carpeta import es_config_de_asistente, es_enlace
+from puente_obed.carpeta import CONFIG_DE_ASISTENTES, es_config_de_asistente, es_enlace
+from puente_obed.config import leer_seguro
 
 CARPETA = ".puente-obed-cuarentena"
 SUFIJO = ".cuarentena"
@@ -72,6 +74,21 @@ class Foto:
 
 def es_git(nombre: str) -> bool:
     return nombre.casefold() == ".git"
+
+
+def inerte(partes: list[str]) -> bool:
+    """Un gancho de ejemplo de git (`.git/hooks/*.sample`): git nunca lo corre (`git init` deja una docena)."""
+    return (len(partes) >= 3 and partes[-1].casefold().endswith(".sample") and partes[-2].casefold() == "hooks"
+            and es_git(partes[-3]))
+
+
+def grafias(nombre: str) -> list[str]:
+    """La lista única va en minúsculas; las instrucciones se escriben con su raíz en mayúsculas (CLAUDE.md,
+    CLAUDE.local.md, AGENTS.override.md): las dos grafías."""
+    if nombre.endswith(".md") and not nombre.startswith(".") and nombre != "copilot-instructions.md":
+        partes = nombre.split(".")
+        return [nombre, ".".join([partes[0].upper(), *partes[1:]])]
+    return [nombre]
 
 
 def vigilado(partes: list[str]) -> bool:
@@ -156,7 +173,7 @@ def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, 
             f.completa = False
             continue
         es_dir = stat.S_ISDIR(st.st_mode)
-        es = dentro or vigilado(ps) or (es_git(nombre) and not es_dir)
+        es = (dentro or vigilado(ps) or (es_git(nombre) and not es_dir)) and not inerte(ps)
         if es:
             f.entradas["/".join(ps)] = _datos_fd(fd, nombre, st)
         if not es_dir:
@@ -288,10 +305,7 @@ def _datos_ruta(ruta: str, st: os.stat_result) -> list:
         h = None
         if st.st_size <= TOPE_HUELLA:
             try:
-                with open(ruta, "rb") as f:
-                    datos = f.read(TOPE_HUELLA + 1)
-                if len(datos) <= TOPE_HUELLA:
-                    h = _huella_contenido(datos)
+                h = _huella_contenido(leer_seguro(ruta, TOPE_HUELLA))
             except OSError:
                 h = None
     elif stat.S_ISLNK(st.st_mode) or es_enlace(st):
@@ -330,7 +344,7 @@ def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: F
             f.completa = False
             continue
         es_dir = stat.S_ISDIR(st.st_mode) and not es_enlace(st)
-        es = dentro or vigilado(ps) or (es_git(nombre) and not es_dir)
+        es = (dentro or vigilado(ps) or (es_git(nombre) and not es_dir)) and not inerte(ps)
         if es:
             f.entradas["/".join(ps)] = _datos_ruta(ruta, st)
         if not es_dir:
@@ -434,3 +448,188 @@ def base_sin(despues: Foto, antes: Foto, pendientes: list[str]) -> Foto:
 
 def tocan_reglas(rutas: list[str]) -> bool:
     return any(r.rsplit("/", 1)[-1].casefold() in REGLAS for r in rutas)
+
+
+# ── Con la foto incompleta: los nombres de la raíz, sin listar ───────────────
+
+def _candidatos() -> list[str]:
+    return sorted({g for n in CONFIG_DE_ASISTENTES for g in grafias(n)})
+
+
+def foto_parcial(raiz: str) -> Foto:
+    """Cuando la carpeta no se puede recorrer entera: un `stat` directo (sin listar la carpeta) a cada nombre de la
+    lista en la raíz, en sus grafías, y a `.git` (archivo, o su `config` y sus `hooks/`). Lo que sea una carpeta de la
+    lista se recorre con su propio tope. Sirve para aislar lo más peligroso aunque no se pueda revisar todo."""
+    f = Foto()
+    try:
+        if POR_DESCRIPTORES:
+            try:
+                rfd = abrir_raiz(raiz)
+            except OSError:
+                f.completa = False
+                return f
+            try:
+                for nombre in [*_candidatos(), ".git"]:
+                    _parcial_fd(rfd, [], nombre, f)
+            finally:
+                os.close(rfd)
+        else:  # pragma: no cover - Windows
+            for nombre in [*_candidatos(), ".git"]:
+                _parcial_ruta(raiz, [], nombre, f)
+    except _Tope:
+        pass
+    return f
+
+
+def _parcial_fd(fd: int, partes: list[str], nombre: str, f: Foto) -> None:
+    ps = [*partes, nombre]
+    try:
+        st = os.stat(nombre, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError:
+        f.completa = False
+        return
+    es_dir = stat.S_ISDIR(st.st_mode)
+    if es_git(nombre) and es_dir:
+        try:
+            hijo = os.open(nombre, _DIR, dir_fd=fd)
+        except OSError:
+            f.completa = False
+            return
+        try:
+            for n in GIT_VIGILADO:
+                _parcial_fd(hijo, ps, n, f)
+        finally:
+            os.close(hijo)
+        return
+    f.entradas["/".join(ps)] = _datos_fd(fd, nombre, st)
+    if es_dir:
+        try:
+            hijo = os.open(nombre, _DIR, dir_fd=fd)
+        except OSError:
+            f.completa = False
+            return
+        try:
+            if (os.fstat(hijo).st_dev, os.fstat(hijo).st_ino) == (st.st_dev, st.st_ino):
+                _recorrer_fd(hijo, ps, True, len(ps), f, None)
+            else:
+                f.completa = False
+        finally:
+            os.close(hijo)
+
+
+def _parcial_ruta(raiz: str, partes: list[str], nombre: str, f: Foto) -> None:  # pragma: no cover - Windows
+    ps = [*partes, nombre]
+    ruta = os.path.join(raiz, *ps)
+    try:
+        st = os.lstat(ruta)
+    except FileNotFoundError:
+        return
+    except OSError:
+        f.completa = False
+        return
+    es_dir = stat.S_ISDIR(st.st_mode) and not es_enlace(st)
+    if es_git(nombre) and es_dir:
+        for n in GIT_VIGILADO:
+            _parcial_ruta(raiz, ps, n, f)
+        return
+    f.entradas["/".join(ps)] = _datos_ruta(ruta, st)
+    if es_dir:
+        _recorrer_rutas(raiz, ps, True, len(ps), f, None)
+
+
+def cambios_parciales(antes: Foto, parcial: Foto) -> list[str]:
+    """Como `cambios`, pero la foto parcial nombra lo de la raíz como se le preguntó (en un disco que no distingue
+    mayúsculas, «claude.md» y «CLAUDE.md» son el mismo): se compara sin distinguir mayúsculas y sale una vez por
+    archivo."""
+    por_nombre = {k.casefold(): v for k, v in antes.entradas.items()}
+    inodos: set[int] = set()
+    salida = []
+    for r, v in sorted(parcial.entradas.items()):
+        if v[0] == stat.S_IFDIR:
+            continue
+        if v[4]:  # el mismo archivo por otra grafía (un inodo 0 no dice nada: algunos discos de Windows)
+            if v[4] in inodos:
+                continue
+            inodos.add(v[4])
+        if por_nombre.get(r.casefold()) != v or v[5] is None:
+            salida.append(r)
+    return salida
+
+
+# ── `.git/config`: lo que no hace correr nada no se mueve ────────────────────
+# Mover `.git/config` deja el repositorio sin remotos. Si lo que cambió sólo usa claves que no hacen correr nada
+# (remotos, ramas, datos de usuario), se deja en su lugar; cualquier otra cosa (core.hooksPath, core.fsmonitor,
+# core.sshCommand, alias, filtros, include, credential…), o algo que no se entiende, va a cuarentena como siempre.
+
+_GIT_SEGURO = {
+    "core": {"repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode",
+             "symlinks", "autocrlf", "eol", "safecrlf", "quotepath", "checkstat", "trustctime"},
+    "remote": {"url", "fetch", "pushurl", "push", "mirror", "prune", "tagopt"},
+    "branch": {"remote", "merge", "rebase", "pushremote", "description"},
+    "user": {"name", "email"},
+    "init": {"defaultbranch"},
+    "pull": {"rebase", "ff"},
+    "fetch": {"prune"},
+    "push": {"default", "autosetupremote"},
+    "extensions": {"objectformat"},
+}
+_SECCION_GIT = re.compile(r'\[\s*([A-Za-z0-9-]+)(?:\s+"((?:[^"\\\n]|\\.)*)")?\s*\]\s*(?:[#;].*)?')
+_CLAVE_GIT = re.compile(r"([A-Za-z][A-Za-z0-9-]*)\s*(?:=(.*))?")
+
+
+def git_config_seguro(texto: str) -> bool:
+    seccion = None
+    for linea in texto.splitlines():
+        t = linea.strip()
+        if not t or t[0] in "#;":
+            continue
+        if t.endswith("\\"):
+            return False  # una línea que sigue en la siguiente: no se revisa, se aísla
+        if t.startswith("["):
+            m = _SECCION_GIT.fullmatch(t)
+            if not m or m.group(1).lower() not in _GIT_SEGURO:
+                return False
+            seccion = m.group(1).lower()
+            if m.group(2) is not None and seccion not in ("remote", "branch"):
+                return False
+            continue
+        m = _CLAVE_GIT.fullmatch(t)
+        if not m or seccion is None or m.group(1).lower() not in _GIT_SEGURO[seccion]:
+            return False
+        valor = (m.group(2) or "").strip().strip('"').lower()
+        if seccion == "remote" and m.group(1).lower() in ("url", "pushurl") and valor.startswith(("ext::", "fd::")):
+            return False
+    return True
+
+
+def es_git_config(rel: str) -> bool:
+    ps = rel.split("/")
+    return len(ps) >= 2 and ps[-1].casefold() == "config" and es_git(ps[-2])
+
+
+def git_config_aceptable(raiz: str, rel: str, entrada: list | None) -> bool:
+    """¿Este `.git/config` que cambió sólo toca claves que no hacen correr nada? Se lee por descriptores y su huella
+    tiene que ser la misma de la foto (lo revisado es lo fotografiado)."""
+    if not entrada or entrada[0] != stat.S_IFREG or not entrada[5]:
+        return False
+    ps = rel.split("/")
+    try:
+        if POR_DESCRIPTORES:
+            rfd = abrir_raiz(raiz)
+            try:
+                pfd = _abrir_carpetas(rfd, ps[:-1])
+                try:
+                    datos = leer_seguro(ps[-1], TOPE_HUELLA, dir_fd=pfd)
+                finally:
+                    os.close(pfd)
+            finally:
+                os.close(rfd)
+        else:  # pragma: no cover - Windows
+            if not _sin_enlaces(raiz, ps[:-1]):
+                return False
+            datos = leer_seguro(os.path.join(raiz, *ps), TOPE_HUELLA)
+        return _huella_contenido(datos) == entrada[5] and git_config_seguro(datos.decode("utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return False

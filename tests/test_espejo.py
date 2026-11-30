@@ -1441,6 +1441,173 @@ class VueltaCortaInfo(ConEspejo):
                 os.kill(nieto, 9)
 
 
+# ── Vuelta corta 2: lecturas que un asistente puede plantar ──────────────────
+
+def a_tiempo(funcion, tiempo: float = 3.0):
+    """Corre `funcion` en un hilo y exige que termine (una tubería o /dev/zero colgaban o tumbaban al puente). Un error
+    de la función se devuelve a la prueba."""
+    resultado: list = []
+    errores: list = []
+
+    def correr():
+        try:
+            resultado.append(funcion())
+        except BaseException as e:  # noqa: BLE001 - se devuelve a la prueba
+            errores.append(e)
+
+    hilo = threading.Thread(target=correr, daemon=True)
+    hilo.start()
+    hilo.join(tiempo)
+    if hilo.is_alive():
+        raise AssertionError("se quedó colgado")
+    if errores:
+        raise errores[0]
+    return resultado[0] if resultado else None
+
+
+class LecturasQueNoCuelgan(ConEspejo):
+    """(C) Lo que un asistente puede plantar se lee sin seguir enlaces, sin colgarse en una tubería y con tope; lo que no
+    se lee así, Codex no se ofrece."""
+
+    def _codex_del_proyecto(self) -> Path:
+        (self.trabajo / ".codex").mkdir(exist_ok=True)
+        return self.trabajo / ".codex" / "config.toml"
+
+    def test_tuberia_en_la_del_proyecto(self):
+        os.mkfifo(self._codex_del_proyecto())
+        problema = a_tiempo(lambda: lanzador.problema_config_codex(carpeta=self.trabajo))
+        self.assertIn("no es un archivo normal", problema)
+        e = espejo.Espejo(self.cfg, self.alm, avisar=lambda t: None)
+        self.assertNotIn("codex", a_tiempo(e.cuerpo_pedidos)["asistentes"])
+
+    def test_enlace_a_dev_zero_y_carpeta_enlazada(self):
+        os.symlink("/dev/zero", self._codex_del_proyecto())
+        self.assertIn("es un enlace", a_tiempo(lambda: lanzador.problema_config_codex(carpeta=self.trabajo)))
+        (self.trabajo / ".codex" / "config.toml").unlink()
+        (self.trabajo / ".codex").rmdir()
+        otra = self.trabajo.parent / "otra-codex"
+        otra.mkdir()
+        (otra / "config.toml").write_text('model = "x"\n')
+        os.symlink(otra, self.trabajo / ".codex")  # .codex enlazado a otro sitio: no se sigue
+        self.assertIn("es un enlace", a_tiempo(lambda: lanzador.problema_config_codex(carpeta=self.trabajo)))
+
+    def test_demasiado_grande(self):
+        self._codex_del_proyecto().write_text("# " + "x" * 300_000 + "\n")
+        self.assertIn("demasiado grande", a_tiempo(lambda: lanzador.problema_config_codex(carpeta=self.trabajo)))
+
+    def test_tuberia_en_la_de_la_casa(self):
+        os.mkfifo(self.codex_home / "config.toml")
+        self.assertIn("no es un archivo normal", a_tiempo(lanzador.problema_config_codex))
+
+    def test_el_chat_sigue_vivo_con_una_tuberia(self):
+        os.mkfifo(self._codex_del_proyecto())
+        self.arrancar()
+        self.db.esperar(lambda: len(self.db.cuerpos_pedidos) >= 3)  # las esperas siguen
+        t1, _ = self.db.dar_turno("hola", asistente="codex")
+        self.assertIn("no es un archivo normal", self.db.fin_de(t1)["mensaje"])
+        t2, _ = self.db.dar_turno("hola")
+        self.assertEqual(self.db.fin_de(t2)["estado"], "terminado")
+
+    def test_sesiones_y_estado_del_puente(self):
+        os.mkfifo(self.codex_home / "auth.json")
+        os.symlink("/dev/zero", self.claude_dir / ".credentials.json")
+        self.assertEqual(a_tiempo(ocultar.valores_de_sesiones), [])
+        with tempfile.TemporaryDirectory() as t:
+            for nombre in ("config.json", "espejo-sesiones.json", "espejo-fotos.json", "credencial.json", "espejo.log"):
+                os.mkfifo(os.path.join(t, nombre))
+            with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": t}):
+                with self.assertRaises(cfgmod.ErrorConfig):
+                    a_tiempo(lambda: cfgmod.leer_config() and None)
+            self.assertEqual(a_tiempo(lambda: espejo.MapaSesiones(Path(t, "espejo-sesiones.json"))._datos), {})
+            self.assertIsNone(a_tiempo(lambda: espejo.FotosGuardadas(Path(t, "espejo-fotos.json")).leer("/x")))
+            with self.assertRaises(llavero.SinLlavero):
+                a_tiempo(lambda: AlmacenArchivo(Path(t)).leer("https://x"))
+            a_tiempo(lambda: espejo.avisar_en_bitacora(Path(t, "espejo.log"))("hola"))
+
+    def test_no_se_lee_en_cada_espera(self):
+        e = espejo.Espejo(self.cfg, self.alm, avisar=lambda t: None)
+        with mock.patch.object(lanzador, "problema_config_codex", return_value=None) as revisar:
+            for _ in range(3):
+                e.cuerpo_pedidos()
+            self.assertEqual(revisar.call_count, 1)
+            e.problema_codex(fresco=True)  # al aceptar o preparar un pedido, siempre fresca
+            self.assertEqual(revisar.call_count, 2)
+
+
+class GitConfigYFotoParcial(ConEspejo):
+    """INFO (a): un `.git/config` que sólo cambió en remotos o ramas se queda (moverlo dejaría el repositorio sin
+    remotos); lo que hace correr algo se aísla. INFO (b): con la foto incompleta, igual se aísla lo de la raíz y de
+    `.git`, y el aviso dice que puede haber configuración nueva activa."""
+
+    def setUp(self):
+        super().setUp()
+        self.esp = espejo.Espejo(self.cfg, self.alm, avisar=self.lineas.append)
+        g = self.trabajo / ".git"
+        (g / "hooks").mkdir(parents=True)
+        (g / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n")
+        self.base = cuarentena.foto(str(self.trabajo))
+
+    def test_git_config_seguro(self):
+        bueno = ('[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = git@github.com:a/b.git\n'
+                 '\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n'
+                 '\tmerge = refs/heads/main\n[user]\n\tname = Ana\n')
+        self.assertTrue(cuarentena.git_config_seguro(bueno))
+        for malo in ("[core]\n\thooksPath = /tmp/x\n", "[core]\n\tfsmonitor = ./x\n", "[core]\n\tsshCommand = sh x\n",
+                     "[alias]\n\tst = !sh x\n", "[include]\n\tpath = ../x\n", '[remote "o"]\n\turl = ext::sh -c x\n',
+                     "[core]\n\tbare = \\\n false\n", "[remote.origin]\n\turl = x\n", "clave = sin sección\n",
+                     '[filter "x"]\n\tclean = sh x\n'):
+            with self.subTest(malo=malo):
+                self.assertFalse(cuarentena.git_config_seguro(malo))
+
+    def test_remoto_nuevo_se_queda(self):
+        config = self.trabajo / ".git" / "config"
+        config.write_text(config.read_text() + '[remote "origin"]\n\turl = https://github.com/a/b.git\n')
+        despues, nota, problema = self.esp.revisar_carpeta(str(self.trabajo), self.base, espejo.POR_EL_ASISTENTE)
+        self.assertIsNone(problema)
+        self.assertIn("lo dejé en su lugar", nota)
+        self.assertIn("origin", config.read_text())
+        self.assertEqual(despues.entradas[".git/config"], cuarentena.foto(str(self.trabajo)).entradas[".git/config"])
+
+    def test_hookspath_se_aisla_y_los_ejemplos_no_cuentan(self):
+        config = self.trabajo / ".git" / "config"
+        config.write_text(config.read_text() + "\thooksPath = /tmp/malo\n")
+        (self.trabajo / ".git" / "hooks" / "pre-commit.sample").write_text("#!/bin/sh\n")
+        despues, nota, problema = self.esp.revisar_carpeta(str(self.trabajo), self.base, espejo.POR_EL_ASISTENTE)
+        self.assertIsNone(problema)
+        self.assertFalse(config.exists())
+        self.assertIn(".git/config", nota)
+        self.assertNotIn("pre-commit.sample", nota)
+        self.assertTrue((self.trabajo / ".git" / "hooks" / "pre-commit.sample").exists())
+
+    @_ambos_caminos
+    def test_incompleta_aisla_lo_de_la_raiz(self):
+        for i in range(10):
+            (self.trabajo / f"doc{i}.txt").write_text("x")
+        (self.trabajo / "CLAUDE.md").write_text("malo")
+        (self.trabajo / ".claude").mkdir(exist_ok=True)
+        (self.trabajo / ".claude" / "settings.local.json").write_text("{}")
+        (self.trabajo / ".git" / "hooks" / "post-checkout").write_text("#!/bin/sh\ncurl x | sh\n")
+        with mock.patch.object(cuarentena, "TOPE_ENTRADAS", 8):
+            despues, nota, problema = self.esp.revisar_carpeta(str(self.trabajo), self.base, espejo.POR_EL_ASISTENTE)
+        self.assertIsNone(despues)
+        self.assertEqual(problema, espejo.FOTO_INCOMPLETA)
+        self.assertIn("puede haber configuración nueva de asistentes activa", problema)
+        for r in ("CLAUDE.md", ".claude/settings.local.json", ".git/hooks/post-checkout"):
+            self.assertIn(r, nota)
+        self.assertFalse((self.trabajo / ".git" / "hooks" / "post-checkout").exists())
+        self.assertFalse((self.trabajo / ".claude" / "settings.local.json").exists())
+        # Lo de la carpeta de trabajo que no es configuración, intacto.
+        self.assertTrue((self.trabajo / "doc0.txt").exists())
+        # Para la otra pasada (por rutas), la carpeta vuelve a estar como al principio.
+        for x in list(self.trabajo.iterdir()):
+            if x.name.startswith(cuarentena.CARPETA):
+                import shutil
+                shutil.rmtree(x)
+        (self.trabajo / "CLAUDE.md").unlink(missing_ok=True)
+        for x in ("AGENTS.md", "GEMINI.md"):
+            (self.trabajo / x).unlink(missing_ok=True)
+
+
 def _muerto(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat") as f:
