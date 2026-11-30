@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -1424,7 +1425,7 @@ class VueltaCortaInfo(ConEspejo):
         self.assertIn("`NOMBRE_KEY=…`", texto)
         reglas = lanzador.reglas_de_configuracion()
         self.assertIn("Edit(**/.git/hooks/**)", reglas)
-        self.assertIn("Write(**/.git/config)", reglas)
+        self.assertIn("Write(**/.git/config*)", reglas)
 
     def test_no_queda_un_hilo_lector_por_pedido(self):
         # El asistente sale y deja a un nieto, fuera de su grupo, con la salida abierta.
@@ -1781,6 +1782,99 @@ class GitDeVerdad(unittest.TestCase):
         for r in ("Edit(**/.git/remotes/**)", "Write(**/.git/remotes/**)", "Edit(**/.git/branches/**)",
                   "Write(**/.git/branches/**)"):
             self.assertIn(r, reglas)
+
+
+    def _fsmonitor(self, marca: Path) -> Path:
+        """Un «fsmonitor» que sólo deja una marca: con él, git corre un programa en cada `git status`."""
+        guion = self.raiz.parent / "fsmonitor.sh"
+        guion.write_text(f'#!/bin/sh\necho x >> "{marca}"\nexit 1\n')
+        guion.chmod(0o755)
+        return guion
+
+    def _espejo(self, lineas: list) -> espejo.Espejo:
+        return espejo.Espejo(cfgmod.Config(carpeta=str(self.raiz)), AlmacenMemoria(), avisar=lineas.append)
+
+    def test_config_worktree(self):
+        marca = self.raiz.parent / "corrio-fsmonitor"
+        guion = self._fsmonitor(marca)
+        self.git("config", "extensions.worktreeConfig", "true")
+        with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(self.conf)}):
+            e = self._espejo([])
+            base = cuarentena.foto(str(self.raiz))
+            (self.raiz / ".git" / "config.worktree").write_text(f"[core]\n\tfsmonitor = {guion}\n")
+            self.git("status")  # git SÍ lo corre…
+            self.assertTrue(marca.exists())
+            despues, nota, problema = e.revisar_carpeta(str(self.raiz), base, espejo.POR_EL_ASISTENTE)
+        self.assertIsNone(problema)
+        self.assertFalse((self.raiz / ".git" / "config.worktree").exists())  # …por eso se aísla, siempre
+        self.assertIn(".git/config.worktree", nota)
+
+    def test_config_de_un_submodulo(self):
+        marca = self.raiz.parent / "corrio-fsmonitor"
+        guion = self._fsmonitor(marca)
+        sub = self.raiz.parent / "sub"
+        sub.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=sub)
+        self.git("commit", "-q", "--allow-empty", "-m", "sub", cwd=sub)
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "x")
+        self.git("commit", "-q", "-m", "con submódulo")
+        config_x = self.raiz / ".git" / "modules" / "x" / "config"
+        self.assertTrue(config_x.exists())
+        with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(self.conf)}):
+            e = self._espejo([])
+            base = cuarentena.foto(str(self.raiz))
+            self.assertIn(".git/modules/x/config", base.entradas)
+            self.assertFalse([r for r in base.entradas if "/objects/" in r or "/refs/" in r or r.endswith(".sample")])
+            config_x.write_text(config_x.read_text() + f"[core]\n\tfsmonitor = {guion}\n")
+            self.git("status")  # el git status de arriba entra al submódulo y corre su fsmonitor
+            self.assertTrue(marca.exists())
+            despues, nota, problema = e.revisar_carpeta(str(self.raiz), base, espejo.POR_EL_ASISTENTE)
+        self.assertIsNone(problema)
+        self.assertFalse(config_x.exists())
+        self.assertIn(".git/modules/x/config", nota)
+
+    def test_arboles_de_trabajo_y_foto_incompleta(self):
+        self.git("worktree", "add", "-q", "-b", "otra", str(self.raiz.parent / "wt"))
+        wt = self.raiz / ".git" / "worktrees" / "wt"
+        self.assertTrue((wt / "commondir").exists())
+        with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(self.conf)}):
+            e = self._espejo([])
+            base = cuarentena.foto(str(self.raiz))
+            self.assertIn(".git/worktrees/wt/commondir", base.entradas)
+            (wt / "config.worktree").write_text("[core]\n\tfsmonitor = /tmp/x\n")
+            (wt / "commondir").write_text("/tmp/otro-git\n")
+            despues, nota, problema = e.revisar_carpeta(str(self.raiz), base, espejo.POR_EL_ASISTENTE)
+            self.assertIsNone(problema)
+            for r in (".git/worktrees/wt/config.worktree", ".git/worktrees/wt/commondir"):
+                self.assertIn(r, nota)
+                self.assertFalse((self.raiz / r).exists())
+            # Con la foto incompleta, la parcial recorre .git con la misma regla.
+            (self.raiz / ".git" / "config.worktree").write_text("[core]\n\tfsmonitor = /tmp/x\n")
+            for i in range(200):
+                (self.raiz / f"doc{i}.txt").write_text("x")
+            with mock.patch.object(cuarentena, "TOPE_ENTRADAS", 150):
+                _, nota, problema = e.revisar_carpeta(str(self.raiz), despues, espejo.POR_EL_ASISTENTE)
+            self.assertEqual(problema, espejo.FOTO_INCOMPLETA)
+            self.assertIn(".git/config.worktree", nota)
+            self.assertFalse((self.raiz / ".git" / "config.worktree").exists())
+        reglas = lanzador.reglas_de_configuracion()
+        for r in ("Edit(**/.git/config*)", "Write(**/.git/config*)", "Edit(**/.git/modules/**)",
+                  "Write(**/.git/modules/**)", "Edit(**/.git/worktrees/**)", "Write(**/.git/worktrees/**)"):
+            self.assertIn(r, reglas)
+
+    def test_remotos_a_esta_computadora(self):
+        equipo = socket.gethostname()
+        for u in ("http://localhost/x", "ssh://LOCALHOST./x", "ssh://x.localhost/y", "ssh://127.0.0.1/x",
+                  "git@127.0.0.2:r", "ssh://[0:0:0:0:0:0:0:1]/x", "ssh://[::1]/x", "git://0.0.0.0/x", "ssh://127.1/x",
+                  "git://2130706433/x", "ssh://0x7f.1/x", "localhost:r", f"ssh://{equipo.upper()}/x",
+                  f"{equipo.split('.')[0]}.local:r", f"https://{equipo}:8443/x"):
+            with self.subTest(url=u):
+                self.assertFalse(cuarentena.url_de_red(u))
+        for u in ("https://github.com/a/b.git", "git@github.com:a/b.git", "https://10.0.0.5/x", "host:repo",
+                  "https://db1.example.com/x"):
+            with self.subTest(url=u):
+                self.assertTrue(cuarentena.url_de_red(u))
+        self.assertFalse(self.seguro_con(("remote.origin.url", "ssh://localhost/home/ana/r.git")))
 
 
 class SesionesEnlazadas(unittest.TestCase):

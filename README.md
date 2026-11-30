@@ -208,8 +208,8 @@ reciente: si el tuyo no tiene alguna de estas opciones, el pedido termina dicié
 
 **La cuarentena.** El puente lleva una foto de la configuración de asistentes que hay en tu carpeta de trabajo
 (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.vscode/`, `.mcp.json`… la lista de abajo, en cualquier nivel, y
-también los ganchos `.git/hooks/`, la configuración `.git/config` y los remotos viejos `.git/remotes/` y `.git/branches/` de git, que corren solos o deciden adónde sube un `git push`): de cada archivo, su tamaño,
-sus fechas y una huella de su contenido (cambiar el contenido sin cambiar el tamaño ni la fecha no la engaña). Lo que
+lo de git que corre solo o decide adónde sube un `git push`: ver abajo): de cada archivo, su tamaño, sus fechas y una
+huella de su contenido (cambiar el contenido sin cambiar el tamaño ni la fecha no la engaña). Lo que
 tu asistente (Claude Code o Codex) cree o cambie ahí lo **mueve** al terminar a `.puente-obed-cuarentena/<fecha>/`, con
 un nombre que ya no tiene efecto (`….cuarentena`) y sin borrar ni pisar nada, y te lo dice en DeBiens. Si era un
 archivo de reglas (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), vuelve a poner las reglas de Obed. La foto se guarda en la
@@ -218,19 +218,24 @@ puente se cerró a mitad de un pedido, o si algo cambió esa configuración entr
 editor, por ejemplo VS Code en `.vscode/`), va igual a cuarentena. Se recorre sin seguir enlaces: si una carpeta del
 camino se cambia por un enlace, el puente no lo sigue, no trae nada de fuera y te avisa.
 
-Con git: los ganchos de ejemplo (`.git/hooks/*.sample`, que git nunca corre) no cuentan, y un `.git/config` que sólo
-cambió en **remotos de red, ramas o datos de usuario** (lo que hacen `git remote add` o `git push -u`) **se queda** en
+Con git, dentro de cada `.git` el puente vigila todo archivo cuyo nombre empiece con `config` (`config`,
+`config.worktree`…), `commondir` y `gitdir`, todo lo de `hooks/`, `remotes/` y `branches/`, y recorre con esa misma
+regla `modules/` y `worktrees/` (cada submódulo y cada árbol de trabajo es otro git: un `fsmonitor` en la configuración
+de un submódulo corre con tu `git status`); no entra a objetos, referencias ni bitácoras. Todo eso, nuevo o cambiado,
+va **siempre** a cuarentena. Los ganchos de ejemplo (`hooks/*.sample`, que git nunca corre) no cuentan. La única
+excepción es el `.git/config` de un repositorio: si sólo cambió en **remotos de red, ramas o datos de usuario** (lo que hacen `git remote add` o `git push -u`) **se queda** en
 su lugar, para no dejar el repositorio sin remotos. «De red» quiere decir que la dirección de cada remoto (`url` y
-`pushurl`) es `https://`, `http://`, `ssh://`, `git://` o `usuario@servidor:ruta`; una **ruta de tu computadora**
-(`./algo`, `../r`, `C:/r`, `file://…`) **no**: ahí `git push` correría los ganchos de ese otro repositorio, fuera de
-toda caja. Y una rama sólo puede apuntar (`remote`, `pushremote`) a un remoto definido en ese mismo archivo, nunca a
+`pushurl`) es `https://`, `http://`, `ssh://`, `git://` o `usuario@servidor:ruta` hacia **otra** computadora; una
+**ruta de tu computadora** (`./algo`, `../r`, `C:/r`, `file://…`) **no**, ni un servidor que sea esta misma
+computadora (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0` o su nombre, también con `.local`): ahí `git push` correría
+los ganchos de un repositorio de aquí, fuera de toda caja. Y una rama sólo puede apuntar (`remote`, `pushremote`) a un remoto definido en ese mismo archivo, nunca a
 «.» ni a una ruta. Si cambió en cualquier otra cosa (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
 `core.pager`, `core.editor`, los `uploadpack`/`receivepack`/`proxy` de un remoto, `http.*`, `credential.*`,
 `url.*.insteadOf`, alias, filtros, `include`…), o en algo que el puente no entiende, va a cuarentena: devuélvelo a mano
-si era tuyo. Se quede o no, la nota de DeBiens (y la terminal) dice **qué remotos cambiaron**, antes → después. Las
-formas viejas de los remotos, `.git/remotes/` y `.git/branches/` (que `git push <nombre>` todavía usa y nadie usa hoy),
-van **siempre** a cuarentena si aparecen o cambian. Lo de `.vscode/` siempre va a cuarentena (sus tareas y ajustes
-pueden correr cosas al abrir la carpeta).
+si era tuyo. Se quede o no, la nota de DeBiens (y la terminal) dice **qué remotos cambiaron**, antes → después. (Las
+formas viejas de los remotos, `.git/remotes/` y `.git/branches/`, las usa todavía `git push <nombre>` y nadie las usa
+hoy: por eso van siempre a cuarentena.) Lo de `.vscode/` siempre va a cuarentena (sus tareas y ajustes pueden correr
+cosas al abrir la carpeta).
 
 Si la carpeta de trabajo **no se puede revisar entera** (más de 100,000 archivos y carpetas, más de 24 niveles, o una
 carpeta que no se deja leer), o algo no se pudo poner en cuarentena, **el chat no corre pedidos** hasta que lo

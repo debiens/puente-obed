@@ -105,8 +105,9 @@ def reglas_de_configuracion() -> list[str]:
         if nombre.startswith(".") and "." not in nombre[1:]:
             patrones.append(f"**/{nombre}/**")  # .claude, .codex, .vscode…: todo lo de dentro
     patrones += ["**/*mcp*.json", "**/*mcp*.jsonc", "**/*mcp*.toml",
-                 "**/.git/hooks/**", "**/.git/config", "**/.git/remotes/**",
-                 "**/.git/branches/**"]  # lo de git que corre solo o elige adónde sube (la cuarentena también lo vigila)
+                 # lo de git que corre solo o elige adónde sube (la cuarentena también lo vigila)
+                 "**/.git/hooks/**", "**/.git/config*", "**/.git/remotes/**", "**/.git/branches/**",
+                 "**/.git/modules/**", "**/.git/worktrees/**"]
     vistos: set[str] = set()
     unicos = [x for x in patrones if not (x in vistos or vistos.add(x))]
     return [f"{herramienta}({p})" for p in unicos for herramienta in ("Edit", "Write")]

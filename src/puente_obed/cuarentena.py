@@ -26,8 +26,10 @@ cambió mientras se recorría), queda INCOMPLETA: el espejo no corre el siguient
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import re
+import socket
 import stat
 import time
 from dataclasses import dataclass, field
@@ -41,11 +43,35 @@ TOPE_ENTRADAS = 100_000
 MAX_NIVELES = 24
 TOPE_HUELLA = 2_000_000
 REGLAS = ("claude.md", "agents.md", "gemini.md")
-# Lo de git que corre solo o decide adónde va un `git push`: los ganchos, la configuración (core.hooksPath,
-# core.fsmonitor, remotos…) y las formas viejas de los remotos, `.git/remotes/<nombre>` («URL: …») y
-# `.git/branches/<nombre>`, que `git push <nombre>` todavía usa. Éstas nadie las usa hoy: nuevas o cambiadas, van
-# siempre a cuarentena (sin «aceptable», a diferencia de `.git/config`).
-GIT_VIGILADO = ("config", "hooks", "remotes", "branches")
+# Lo de git que corre solo o decide adónde va un `git push`, DENTRO DE CUALQUIER `.git`:
+#   · todo archivo cuyo nombre empiece con «config» (`config`, `config.worktree`…) y `commondir`/`gitdir` (dicen de
+#     dónde sale la configuración de un árbol de trabajo);
+#   · todo lo de `hooks/`, `remotes/` y `branches/` (las formas viejas de los remotos, que `git push <nombre>` usa);
+#   · y `modules/` y `worktrees/` se recorren con esta MISMA regla: cada submódulo y cada árbol de trabajo es otro git
+#     (un `fsmonitor` en `.git/modules/x/config` corre con el `git status` de arriba).
+# No se entra a objetos, referencias ni bitácoras. Todo esto, nuevo o cambiado, va SIEMPRE a cuarentena; la única
+# excepción («aceptable») es el `.git/config` de un repositorio, que se revisa clave por clave.
+GIT_VIGILADO = ("config", "hooks", "remotes", "branches")  # lo que mira la foto parcial en cada `.git`
+_GIT_TODO = frozenset({"hooks", "remotes", "branches"})
+_GIT_ANIDADOS = frozenset({"modules", "worktrees"})
+_GIT_ARCHIVOS = frozenset({"commondir", "gitdir"})
+_GIT_FUERA = frozenset({"objects", "refs", "logs", "info", "lfs", "rr-cache", "rebase-merge", "rebase-apply",
+                        "sequencer", "svn"})
+
+
+def _en_git(nombre: str, es_dir: bool, modo: int) -> tuple[bool, str | int | None]:
+    """Dentro de un `.git` (`modo` 1) o de sus `modules/` y `worktrees/` (`modo` 2, donde cada carpeta puede ser otro
+    git o parte del nombre de un submódulo): (¿se registra?, cómo se entra si es carpeta: «todo», un modo, o None)."""
+    n = nombre.casefold()
+    if not es_dir:
+        return n.startswith("config") or n in _GIT_ARCHIVOS, None
+    if n in _GIT_TODO:
+        return True, "todo"
+    if n in _GIT_ANIDADOS:
+        return False, 2
+    if n in _GIT_FUERA:
+        return False, None
+    return False, (2 if modo == 2 else None)
 
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _ARCH = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -83,9 +109,10 @@ def es_git(nombre: str) -> bool:
 
 
 def inerte(partes: list[str]) -> bool:
-    """Un gancho de ejemplo de git (`.git/hooks/*.sample`): git nunca lo corre (`git init` deja una docena)."""
+    """Un gancho de ejemplo de git (`…/.git/…/hooks/*.sample`, también de un submódulo): git nunca lo corre
+    (`git init` y `git submodule add` dejan una docena)."""
     return (len(partes) >= 3 and partes[-1].casefold().endswith(".sample") and partes[-2].casefold() == "hooks"
-            and es_git(partes[-3]))
+            and any(es_git(p) for p in partes[:-2]))
 
 
 def grafias(nombre: str) -> list[str]:
@@ -165,7 +192,7 @@ def _registrar_fd(f: Foto, fd: int, nombre: str, ps: list[str], st: os.stat_resu
             pass
 
 
-def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, solo: tuple | None) -> None:
+def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, git: int = 0) -> None:
     try:
         nombres = os.listdir(fd)
     except OSError:
@@ -178,8 +205,6 @@ def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, 
             raise _Tope
         if not partes and nombre == CARPETA:
             continue
-        if solo is not None and nombre.casefold() not in solo:
-            continue  # dentro de .git sólo se mira lo que corre solo (no los objetos)
         ps = [*partes, nombre]
         try:
             st = os.stat(nombre, dir_fd=fd, follow_symlinks=False)
@@ -189,10 +214,16 @@ def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, 
             f.completa = False
             continue
         es_dir = stat.S_ISDIR(st.st_mode)
-        es = (dentro or vigilado(ps) or (es_git(nombre) and not es_dir)) and not inerte(ps)
-        if es:
+        if git:
+            es, entrar = _en_git(nombre, es_dir, git)
+            hijo_dentro, hijo_git = (True, 0) if entrar == "todo" else (False, entrar)
+        else:
+            es = dentro or vigilado(ps) or (es_git(nombre) and not es_dir)
+            entrar = True
+            hijo_dentro, hijo_git = (es, 0) if not (es_git(nombre) and not dentro) else (False, 1)
+        if es and not inerte(ps):
             _registrar_fd(f, fd, nombre, ps, st)
-        if not es_dir:
+        if not es_dir or entrar is None:
             continue
         if nivel + 1 >= MAX_NIVELES:
             f.completa = False
@@ -207,7 +238,7 @@ def _recorrer_fd(fd: int, partes: list[str], dentro: bool, nivel: int, f: Foto, 
             if (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino):
                 f.completa = False  # la cambiaron mientras se recorría
                 continue
-            _recorrer_fd(hijo, ps, es, nivel + 1, f, GIT_VIGILADO if es_git(nombre) else None)
+            _recorrer_fd(hijo, ps, hijo_dentro, nivel + 1, f, hijo_git)
         finally:
             os.close(hijo)
 
@@ -342,7 +373,7 @@ def _registrar_ruta(f: Foto, ruta: str, ps: list[str], st: os.stat_result) -> No
             pass
 
 
-def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: Foto, solo: tuple | None) -> None:
+def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: Foto, git: int = 0) -> None:
     if not _sin_enlaces(raiz, partes):
         f.completa = False
         return
@@ -358,8 +389,6 @@ def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: F
             raise _Tope
         if not partes and nombre == CARPETA:
             continue
-        if solo is not None and nombre.casefold() not in solo:
-            continue
         ps = [*partes, nombre]
         ruta = os.path.join(raiz, *ps)
         try:
@@ -370,15 +399,21 @@ def _recorrer_rutas(raiz: str, partes: list[str], dentro: bool, nivel: int, f: F
             f.completa = False
             continue
         es_dir = stat.S_ISDIR(st.st_mode) and not es_enlace(st)
-        es = (dentro or vigilado(ps) or (es_git(nombre) and not es_dir)) and not inerte(ps)
-        if es:
+        if git:
+            es, entrar = _en_git(nombre, es_dir, git)
+            hijo_dentro, hijo_git = (True, 0) if entrar == "todo" else (False, entrar)
+        else:
+            es = dentro or vigilado(ps) or (es_git(nombre) and not es_dir)
+            entrar = True
+            hijo_dentro, hijo_git = (es, 0) if not (es_git(nombre) and not dentro) else (False, 1)
+        if es and not inerte(ps):
             _registrar_ruta(f, ruta, ps, st)
-        if not es_dir:
+        if not es_dir or entrar is None:
             continue
         if nivel + 1 >= MAX_NIVELES:
             f.completa = False
             continue
-        _recorrer_rutas(raiz, ps, es, nivel + 1, f, GIT_VIGILADO if es_git(nombre) else None)
+        _recorrer_rutas(raiz, ps, hijo_dentro, nivel + 1, f, hijo_git)
 
 
 def _aislar_rutas(raiz: str, rutas: list[str]) -> tuple[list[str], str | None, list[str]]:
@@ -434,11 +469,11 @@ def foto(raiz: str) -> Foto:
                 f.completa = False
                 return f
             try:
-                _recorrer_fd(fd, [], False, 0, f, None)
+                _recorrer_fd(fd, [], False, 0, f)
             finally:
                 os.close(fd)
         else:
-            _recorrer_rutas(raiz, [], False, 0, f, None)
+            _recorrer_rutas(raiz, [], False, 0, f)
     except _Tope:
         pass
     return f
@@ -485,8 +520,9 @@ def _candidatos() -> list[str]:
 
 def foto_parcial(raiz: str) -> Foto:
     """Cuando la carpeta no se puede recorrer entera: un `stat` directo (sin listar la carpeta) a cada nombre de la
-    lista en la raíz, en sus grafías, y a `.git` (archivo, o su `config` y sus `hooks/`). Lo que sea una carpeta de la
-    lista se recorre con su propio tope. Sirve para aislar lo más peligroso aunque no se pueda revisar todo."""
+    lista en la raíz, en sus grafías, y a `.git` (si es archivo, él; si es carpeta, se recorre con la regla de git:
+    `config*`, `hooks/`, `remotes/`, `branches/`, `modules/`, `worktrees/`). Lo que sea una carpeta de la lista se
+    recorre igual. Con el mismo tope. Sirve para aislar lo más peligroso aunque no se pueda revisar todo."""
     f = Foto()
     try:
         if POR_DESCRIPTORES:
@@ -518,19 +554,9 @@ def _parcial_fd(fd: int, partes: list[str], nombre: str, f: Foto) -> None:
         f.completa = False
         return
     es_dir = stat.S_ISDIR(st.st_mode)
-    if es_git(nombre) and es_dir:
-        try:
-            hijo = os.open(nombre, _DIR, dir_fd=fd)
-        except OSError:
-            f.completa = False
-            return
-        try:
-            for n in GIT_VIGILADO:
-                _parcial_fd(hijo, ps, n, f)
-        finally:
-            os.close(hijo)
-        return
-    _registrar_fd(f, fd, nombre, ps, st)
+    git = es_git(nombre) and es_dir
+    if not git:
+        _registrar_fd(f, fd, nombre, ps, st)
     if es_dir:
         try:
             hijo = os.open(nombre, _DIR, dir_fd=fd)
@@ -539,7 +565,7 @@ def _parcial_fd(fd: int, partes: list[str], nombre: str, f: Foto) -> None:
             return
         try:
             if (os.fstat(hijo).st_dev, os.fstat(hijo).st_ino) == (st.st_dev, st.st_ino):
-                _recorrer_fd(hijo, ps, True, len(ps), f, None)
+                _recorrer_fd(hijo, ps, not git, len(ps), f, 1 if git else 0)
             else:
                 f.completa = False
         finally:
@@ -557,13 +583,11 @@ def _parcial_ruta(raiz: str, partes: list[str], nombre: str, f: Foto) -> None:  
         f.completa = False
         return
     es_dir = stat.S_ISDIR(st.st_mode) and not es_enlace(st)
-    if es_git(nombre) and es_dir:
-        for n in GIT_VIGILADO:
-            _parcial_ruta(raiz, ps, n, f)
-        return
-    _registrar_ruta(f, ruta, ps, st)
+    git = es_git(nombre) and es_dir
+    if not git:
+        _registrar_ruta(f, ruta, ps, st)
     if es_dir:
-        _recorrer_rutas(raiz, ps, True, len(ps), f, None)
+        _recorrer_rutas(raiz, ps, not git, len(ps), f, 1 if git else 0)
 
 
 def cambios_parciales(antes: Foto, parcial: Foto) -> list[str]:
@@ -665,24 +689,61 @@ def leer_git_config(texto: str) -> list[tuple[str, str | None, str, str | None]]
     return salida
 
 
+_NUMERICO = re.compile(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}")
+
+
+def host_local(host: str) -> bool:
+    """¿Este host es esta misma computadora? `localhost` (y `*.localhost`), 127.0.0.0/8, ::1, 0.0.0.0, `::` y el
+    nombre del equipo (sin distinguir mayúsculas, también con `.local`). Un número escrito de otra forma («127.1»,
+    «2130706433», «0x7f.1»), que git y ssh entienden como 127.0.0.1, también: en la duda, local."""
+    h = host.strip("[]").rstrip(".").casefold()
+    if not h or h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        mapeada = getattr(ip, "ipv4_mapped", None)
+        return any(x is not None and (x.is_loopback or x.is_unspecified) for x in (ip, mapeada))
+    if _NUMERICO.fullmatch(h):
+        return True  # una dirección numérica que no es la forma normal
+    try:
+        equipo = socket.gethostname().casefold().rstrip(".")
+    except OSError:
+        equipo = ""
+    nombres = {x for x in (equipo, equipo.split(".")[0]) if x}
+    return h in nombres or h in {f"{x}.local" for x in nombres}
+
+
+def _host_de(hostpuerto: str) -> str | None:
+    if hostpuerto.startswith("["):
+        cierre = hostpuerto.find("]")
+        return hostpuerto[1:cierre] if cierre > 1 else None
+    return hostpuerto.rsplit(":", 1)[0] if ":" in hostpuerto else hostpuerto
+
+
 def url_de_red(u: str | None) -> bool:
     """Sólo direcciones de RED: `https://`, `http://`, `ssh://`, `git://`, o el estilo scp (`usuario@host:ruta`,
     `host:ruta`) con un host sin «/», que no empiece con «-» y que no sea una sola letra (la unidad `C:` de Windows).
-    Nada de rutas locales (ahí git corre los ganchos de ese repositorio), `file://`, `algo::` (ayudantes de transporte)
-    ni algo que empiece con «-» (sería una opción)."""
+    Nada de rutas locales (ahí git corre los ganchos de ese repositorio), `file://`, `algo::` (ayudantes de transporte),
+    algo que empiece con «-» (sería una opción) ni un host que sea esta misma computadora (`host_local`: por ssh o
+    git llegaría a los ganchos de un repositorio de aquí)."""
     if not u or u.startswith("-") or "::" in u or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in u):
         return False
     if "://" in u:
         if not u.lower().startswith(_ESQUEMAS_RED):
             return False
         autoridad = u.split("://", 1)[1].split("/", 1)[0]
-        usuario, _, host = autoridad.rpartition("@")
-        return bool(host) and not host.startswith("-") and not usuario.startswith("-")
+        usuario, _, hostpuerto = autoridad.rpartition("@")
+        host = _host_de(hostpuerto)
+        return (bool(host) and not host.startswith("-") and not usuario.startswith("-")
+                and not host_local(host))
     m = _SCP.fullmatch(u)
     if not m:
         return False
     usuario, host = m.group(1) or "", m.group(2)
-    return len(host) > 1 and not host.startswith("-") and not usuario.startswith("-")
+    return len(host) > 1 and not host.startswith("-") and not usuario.startswith("-") and not host_local(host)
 
 
 def git_config_seguro(texto: str) -> bool:
