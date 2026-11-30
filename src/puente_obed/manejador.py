@@ -130,6 +130,9 @@ def _registrar_macos(comando: list[str], ensayo: bool) -> list[str]:  # pragma: 
                  ["-replace", "CFBundleIdentifier", "-string", "mx.com.debiens.puente-obed"],
                  ["-replace", "LSUIElement", "-bool", "true"]):
         subprocess.run(["plutil", *args, str(plist)], check=True, capture_output=True)
+    # Cambiar el Info.plist rompe la firma que puso osacompile: se vuelve a firmar (firma local, «-»).
+    if shutil.which("codesign"):
+        subprocess.run(["codesign", "-f", "-s", "-", str(app)], capture_output=True)
     if os.path.exists(LSREGISTER):
         subprocess.run([LSREGISTER, "-f", str(app)], capture_output=True)
     return hecho

@@ -5,8 +5,10 @@
 # Nunca con sudo: el puente es de tu usuario y vive en tu carpeta.
 set -u
 
-# De dónde se baja el puente. Una sola constante (la misma que usa «obed-puente actualizar»).
-URL="https://github.com/debiens/puente-obed/archive/refs/heads/main.zip"
+# La VERSIÓN publicada que se instala (una etiqueta del repositorio; nunca lo último de una rama).
+VERSION="0.1.0"
+URL="https://github.com/debiens/puente-obed/archive/refs/tags/v${VERSION}.zip"
+# Respaldo, sólo si un día hiciera falta y a mano: https://github.com/debiens/puente-obed/archive/refs/heads/main.zip
 
 ENSAYO=""
 [ "${1:-}" = "--ensayo" ] && ENSAYO="--ensayo"
@@ -14,7 +16,7 @@ amarillo() { printf '\033[33m%s\033[0m\n' "$1"; }
 paso() { printf '· %s\n' "$1"; }
 cerrar() { [ -t 0 ] && read -r -p "Pulsa Enter para cerrar." _; exit "${1:-0}"; }
 
-echo "Puente de Obed - instalador para macOS"
+echo "Puente de Obed ${VERSION} - instalador para macOS"
 [ -n "$ENSAYO" ] && echo "MODO ENSAYO: no se instala ni se cambia nada."
 if [ "$(id -u)" = "0" ]; then
   amarillo "No lo corras con sudo ni como administrador."
@@ -47,7 +49,7 @@ fi
 # 2 · El puente (se vuelve a bajar entero: así se actualiza)
 paso "Puente de Obed desde $URL"
 if [ -n "$ENSAYO" ]; then
-  paso "(ensayo) uv tool install --force --refresh $URL"
+  paso "(ensayo) se correría: uv tool install --force --refresh $URL"
 else
   uv tool install --force --refresh "$URL" || { amarillo "No se pudo instalar el puente. Revisa tu conexión y vuelve a intentarlo."; cerrar 1; }
   uv tool update-shell >/dev/null 2>&1 || true

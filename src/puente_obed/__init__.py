@@ -9,5 +9,14 @@ Qué hace, en corto:
 
 VERSION = "0.1.0"
 
-# De dónde se instala (y se actualiza) el puente. Un solo sitio: lo usan `actualizar` y los instaladores.
-URL_PAQUETE = "https://github.com/debiens/puente-obed/archive/refs/heads/main.zip"
+# De dónde se instala: la ETIQUETA de una versión publicada (`v0.1.0`), nunca lo último de una rama. Los instaladores
+# llevan la misma versión fija. Respaldo, sólo si un día hiciera falta y a mano:
+#   https://github.com/debiens/puente-obed/archive/refs/heads/main.zip
+URL_REPO = "https://github.com/debiens/puente-obed"
+
+
+def url_de_version(version: str = VERSION) -> str:
+    return f"{URL_REPO}/archive/refs/tags/v{version}.zip"
+
+
+URL_PAQUETE = url_de_version()

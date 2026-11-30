@@ -13,8 +13,8 @@ from puente_obed import VERSION, asistentes, dialogos, manejador
 from puente_obed import config as cfgmod
 from puente_obed import llavero, oauth
 from puente_obed.candado import Candado, CandadoOcupado
-from puente_obed.carpeta import Carpeta, ErrorCarpeta, validar_raiz
-from puente_obed.descargas import origenes_permitidos
+from puente_obed.carpeta import Carpeta, ErrorCarpeta, comprobar_raiz_guardada, validar_raiz
+from puente_obed.descargas import prefijos_permitidos
 from puente_obed.herramientas import Herramientas
 from puente_obed.red import ErrorRed
 from puente_obed.remoto import ErrorRemoto, Remoto, metadatos_del_puente
@@ -158,7 +158,11 @@ def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
         return 3
     try:
         if accion == "carpeta":
-            raiz = elegir_carpeta(None, confirmar=confirmar, elegir=elegir, inicial=cfg.carpeta)
+            try:
+                raiz = elegir_carpeta(None, confirmar=confirmar, elegir=elegir, inicial=cfg.carpeta)
+            except ErrorCarpeta as e:
+                avisar(TITULO, str(e))
+                return 1
             if raiz is None:
                 return 1
             cfg.carpeta = str(raiz)
@@ -204,24 +208,32 @@ def cmd_mcp(entrada=None, salida=None) -> int:
     except cfgmod.ErrorConfig as e:
         print(f"[puente-obed] {e}", file=sys.stderr)
         cfg = None
-    carpeta = None
+    carpeta, motivo = None, None
     if cfg and cfg.carpeta:
         try:
-            carpeta = Carpeta(validar_raiz(cfg.carpeta))
+            carpeta = Carpeta(comprobar_raiz_guardada(cfg.carpeta))
         except ErrorCarpeta as e:
+            motivo = str(e)
             print(f"[puente-obed] la carpeta de trabajo no se acepta: {e}", file=sys.stderr)
     remoto = Remoto(oauth.Sesion(cfg, llavero.almacen_de(cfg))) if cfg else None
     cache: dict = {}
 
-    def permitidos() -> set[str]:
-        if "p" not in cache:
-            cache["p"] = origenes_permitidos(metadatos_del_puente(cfg.origen).get("descargas"), cfg.origen)
-        return cache["p"]
+    def permitidos() -> list:
+        if "p" in cache:
+            return cache["p"]
+        if cfg is None:
+            return []
+        meta = metadatos_del_puente(cfg.origen)
+        prefijos = prefijos_permitidos(meta, cfg.origen)
+        if meta.get("ok") is True:  # lo que no contestó se vuelve a pedir la próxima vez
+            cache["p"] = prefijos
+        return prefijos
 
     nota = (f"Carpeta de trabajo de DeBiens en esta computadora: {carpeta.raiz}. Los documentos que hagas van ahí, con "
             "las herramientas carpeta_guardar, carpeta_leer, carpeta_listar y descargar_documento (sólo tocan esa "
-            "carpeta).") if carpeta else "No hay carpeta de trabajo elegida: la persona la elige con «obed-puente carpeta»."
-    ServidorLocal(remoto, Herramientas(carpeta, permitidos), nota_carpeta=nota).correr(
+            "carpeta).") if carpeta else (motivo or "No hay carpeta de trabajo elegida: la persona la elige con «obed-puente "
+                                               "carpeta».")
+    ServidorLocal(remoto, Herramientas(carpeta, permitidos, motivo), nota_carpeta=nota).correr(
         entrada or sys.stdin.buffer, salida or sys.stdout.buffer)
     return 0
 

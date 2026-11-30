@@ -7,15 +7,15 @@ termina diciendo, en amarillo, lo que quedó pendiente. Se vuelve a correr para 
 
 from __future__ import annotations
 
-import shutil
+import re
 import subprocess
 import sys
 
-from puente_obed import URL_PAQUETE, VERSION, asistentes, dialogos, manejador
+from puente_obed import VERSION, asistentes, dialogos, manejador, url_de_version
 from puente_obed import config as cfgmod
 from puente_obed import llavero
 from puente_obed.acciones import TITULO, amarillo, cmd_conectar, elegir_carpeta
-from puente_obed.carpeta import ErrorCarpeta, validar_raiz
+from puente_obed.carpeta import ErrorCarpeta, comprobar_raiz_guardada, validar_raiz
 
 
 def _paso(texto: str) -> None:
@@ -48,7 +48,7 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
             raiz = validar_raiz(carpeta) if sin_preguntas else elegir_carpeta(carpeta, ensayo=ensayo)
         elif cfg.carpeta and (sin_preguntas or dialogos.confirmar(
                 TITULO, f"¿Sigues usando esta carpeta de trabajo?\n\n{cfg.carpeta}")):
-            raiz = validar_raiz(cfg.carpeta)
+            raiz = comprobar_raiz_guardada(cfg.carpeta)
         elif not sin_preguntas:
             raiz = elegir_carpeta(None, ensayo=ensayo, inicial=cfg.carpeta)
     except ErrorCarpeta as e:
@@ -72,9 +72,11 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
 
     # 3 · El botón «Conectar esta computadora»
     comando = asistentes.comando_puente()
+    conf = str(cfgmod.carpeta_config())
+    preguntar = None if (sin_preguntas or ensayo) else (lambda texto: dialogos.confirmar(TITULO, texto))
     try:
-        for h in manejador.registrar(comando, ensayo=ensayo):
-            _paso(f"Botón de DeBiens registrado: {h}")
+        for h in manejador.registrar([*comando, "--config", conf], ensayo=ensayo):
+            _paso(f"Botón de DeBiens {'se registraría' if ensayo else 'registrado'}: {h}")
     except Exception as e:  # el sistema puede negarse de muchas maneras; el resto de la instalación sigue
         pendientes.append(f"No pude registrar el botón «Conectar esta computadora» ({type(e).__name__}). Puedes "
                           "conectar igual con «obed-puente conectar».")
@@ -86,12 +88,12 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
                           "tu cuenta y vuelve a correr este instalador.")
     for cmd, ruta in hay.items():
         if cmd in ("claude", "codex"):
-            ok, texto = asistentes.registrar_cli(cmd, ruta, comando, ensayo=ensayo)
+            ok, texto = asistentes.registrar_cli(cmd, ruta, comando, conf, ensayo=ensayo, preguntar=preguntar)
         elif cmd == "gemini":
-            ok, texto = asistentes.registrar_gemini(comando, ensayo=ensayo)
+            ok, texto = asistentes.registrar_gemini(comando, conf, ensayo=ensayo, preguntar=preguntar)
         else:
             ok, texto = False, (f"{asistentes.nombre_de(cmd)}: agrégale este servidor MCP (stdio):\n"
-                                + asistentes.bloque_para_pegar(comando))
+                                + asistentes.bloque_para_pegar(comando, conf))
         (_paso if ok else pendientes.append)(texto)
 
     # 5 · Las reglas de Obed, en la carpeta
@@ -102,6 +104,8 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
     if not ensayo:
         cfgmod.guardar_config(cfg)
         _paso(f"Configuración guardada en {cfgmod.casa_corta(cfgmod.ruta_config())}")
+    else:
+        _paso(f"Se guardaría la configuración en {cfgmod.casa_corta(cfgmod.ruta_config())}")
 
     # 6 · Conectar
     conectado = False
@@ -133,21 +137,23 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
     return 0
 
 
-def actualizar(*, ensayo: bool = False) -> int:
-    uv = shutil.which("uv")
+def actualizar(*, ensayo: bool = False, version: str | None = None) -> int:
+    """Vuelve a instalar desde la ETIQUETA de una versión (la de ahora, o la que se pida con `--version`). Una versión
+    nueva viene con su instalador nuevo: volver a correrlo también actualiza."""
+    if version is not None and not re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", version):
+        print("La versión va como 1.2.3.")
+        return 1
+    uv = asistentes.buscar_ejecutable("uv")
     if not uv:
         print("No encuentro uv. Vuelve a correr el instalador de tu sistema (el de doble clic): también actualiza.")
         return 1
-    orden = [uv, "tool", "install", "--force", "--refresh", URL_PAQUETE]
-    print("Actualizando: " + " ".join(orden[1:]))
+    orden = [uv, "tool", "install", "--force", "--refresh", url_de_version(version or VERSION)]
+    print(("Se correría: " if ensayo else "Instalando: ") + " ".join(orden[1:]))
     if ensayo:
-        print("(ensayo: no se corrió)")
         return 0
     r = subprocess.run(orden)
     if r.returncode != 0:
-        print("No se pudo actualizar. Vuelve a intentarlo o corre el instalador de tu sistema.")
+        print("No se pudo instalar. Vuelve a intentarlo o corre el instalador de tu sistema.")
         return 1
-    nuevo = shutil.which("obed-puente")
-    if nuevo:
-        return subprocess.run([nuevo, "instalar", "--sin-preguntas"]).returncode
-    return 0
+    nuevo = asistentes.comando_puente()
+    return subprocess.run([*nuevo, "instalar", "--sin-preguntas"]).returncode

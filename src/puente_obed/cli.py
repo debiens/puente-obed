@@ -1,12 +1,15 @@
 """`obed-puente`: los comandos.
 
 `abrir` (lo que llama el sistema al pulsar el botón de DeBiens) se atiende ANTES de argparse y no acepta opciones:
-si una dirección mal formada metiera algo como «--servidor …» después, se ignora.
+si una dirección mal formada metiera algo como «--servidor …» después, se ignora. Lo registrado es
+`<puente> --config <carpeta> abrir <enlace>`: la carpeta de configuración va ANTES de «abrir» (la pone el instalador;
+el enlace no puede llegar ahí).
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from puente_obed import VERSION
@@ -14,6 +17,9 @@ from puente_obed import VERSION
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) >= 3 and argv[0] == "--config" and argv[2] == "abrir":
+        _usar_config(argv[1])
+        argv = argv[2:]
     if argv and argv[0] == "abrir":
         from puente_obed.acciones import cmd_abrir
 
@@ -42,9 +48,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("diagnostico", help="Lo que se le manda a soporte: sin llaves ni datos.")
     ca = sub.add_parser("carpeta", help="Ve o cambia la carpeta de trabajo.")
     ca.add_argument("ruta", nargs="?", help="Sin ruta: el selector del sistema.")
-    sub.add_parser("mcp", help="El servidor MCP local (lo arranca tu asistente).")
-    a = sub.add_parser("actualizar", help="Baja la versión nueva y vuelve a registrar.")
+    m = sub.add_parser("mcp", help="El servidor MCP local (lo arranca tu asistente).")
+    m.add_argument("--config", help="La carpeta de configuración (la pone el instalador).")
+    a = sub.add_parser("actualizar", help="Vuelve a instalar (esta versión o la que digas) y a registrar.")
     a.add_argument("--ensayo", action="store_true")
+    a.add_argument("--version", help="La versión publicada a instalar, como 1.2.3.")
 
     args = p.parse_args(argv)
     if args.comando is None:
@@ -69,9 +77,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.comando == "carpeta":
             return acciones.cmd_carpeta(args.ruta)
         if args.comando == "mcp":
+            if args.config:
+                _usar_config(args.config)
             return acciones.cmd_mcp()
         if args.comando == "actualizar":
-            return instalar.actualizar(ensayo=args.ensayo)
+            return instalar.actualizar(ensayo=args.ensayo, version=args.version)
     except ErrorConfig as e:
         print(e)
         return 1
@@ -79,6 +89,12 @@ def main(argv: list[str] | None = None) -> int:
         print("\nCancelado.")
         return 130
     return 0
+
+
+def _usar_config(ruta: str) -> None:
+    """La carpeta de configuración que registró el instalador (absoluta; si no, se ignora)."""
+    if ruta and os.path.isabs(ruta):
+        os.environ["PUENTE_OBED_CONFIG"] = ruta
 
 
 if __name__ == "__main__":  # pragma: no cover
