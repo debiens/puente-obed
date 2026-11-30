@@ -124,12 +124,41 @@ def _seguro_en_windows(ruta_exe: str, comando: list[str]) -> bool:
 
 # ── Lo que ya tiene la persona ───────────────────────────────────────────────
 
-def existente_claude(ruta: str, correr=_correr) -> str | None:
-    """El servidor «debiens» que ya tiene Claude Code (cualquier ámbito), como texto; None si no hay."""
+def ruta_claude_json() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base) if base else Path.home()) / ".claude.json"
+
+
+def existente_claude_archivo(ruta: Path | None = None) -> tuple[bool, str | None]:
+    """Sólo LEE el archivo de Claude Code (sin correr nada ni conectarse a nada): (se pudo leer, el «debiens» del
+    ámbito de usuario como texto o None)."""
+    ruta = ruta or ruta_claude_json()
+    try:
+        if ruta.stat().st_size > 50_000_000:
+            return False, None
+        datos = json.loads(ruta.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True, None
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+        return False, None
+    servidores = datos.get("mcpServers") if isinstance(datos, dict) else None
+    if isinstance(servidores, dict) and NOMBRE_MCP in servidores:
+        return True, json.dumps(servidores[NOMBRE_MCP], ensure_ascii=False)
+    return True, None
+
+
+def existente_claude(ruta: str, correr=_correr, *, ensayo: bool = False) -> tuple[bool, str | None]:
+    """(se sabe, el servidor «debiens» que ya tiene Claude Code como texto o None). Primero se lee su archivo; sólo si
+    no se puede, y NUNCA en el ensayo, se pregunta a `claude mcp get` (que puede conectarse al servidor)."""
+    leido, texto = existente_claude_archivo()
+    if leido:
+        return True, texto
+    if ensayo:
+        return False, None
     r = correr([ruta, "mcp", "get", NOMBRE_MCP])
     if r is None or r.returncode != 0:
-        return None
-    return (r.stdout or "") + (r.stderr or "") or "(sin detalle)"
+        return True, None
+    return True, (r.stdout or "") + (r.stderr or "") or "(sin detalle)"
 
 
 def ruta_codex() -> Path:
@@ -138,13 +167,27 @@ def ruta_codex() -> Path:
 
 
 def existente_codex(ruta: Path | None = None) -> str | None:
+    """El «debiens» de Codex como texto (en cualquier forma: tabla, tabla en línea o claves con puntos); None si no
+    hay. Si el archivo no se entiende pero nombra «debiens» junto a «mcp_servers», cuenta como uno que ya existe (y no
+    es el puente): se pregunta antes de tocarlo."""
     ruta = ruta or ruta_codex()
     try:
         texto = ruta.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    m = re.search(r'(?ms)^\s*\[\s*mcp_servers\s*\.\s*"?debiens"?\s*\]\s*$(.*?)(?=^\s*\[|\Z)', texto)
-    return m.group(0) if m else None
+    try:
+        import tomllib  # Python 3.11+
+
+        servidores = tomllib.loads(texto).get("mcp_servers")
+        if isinstance(servidores, dict) and NOMBRE_MCP in servidores:
+            return json.dumps(servidores[NOMBRE_MCP], ensure_ascii=False)
+        return None
+    except ImportError:
+        pass
+    except Exception:  # un TOML que no se entiende
+        pass
+    lineas = [x for x in texto.splitlines() if "mcp_servers" in x and re.search(r'\b"?debiens"?\b', x)]
+    return "\n".join(lineas) if lineas else None
 
 
 # ── Registrar ─────────────────────────────────────────────────────────────────
@@ -177,18 +220,19 @@ def registrar_cli(cmd: str, ruta: str, comando: list[str], carpeta_config: str, 
     if cmd == "claude":
         quitar = [ruta, "mcp", "remove", "-s", "user", NOMBRE_MCP]
         poner = [ruta, "mcp", "add", "-s", "user", NOMBRE_MCP, "--", *completo]
-        existente = existente_claude(ruta, correr)
+        sabido, existente = existente_claude(ruta, correr, ensayo=ensayo)
     else:
         quitar = [ruta, "mcp", "remove", NOMBRE_MCP]
         poner = [ruta, "mcp", "add", NOMBRE_MCP, "--", *completo]
-        existente = existente_codex()
+        sabido, existente = True, existente_codex()
     no = _ajeno(nombre_de(cmd), existente, ensayo=ensayo, preguntar=preguntar)
     if no:
         return False, no
     texto = " ".join(poner[1:])
     if ensayo:
         extra = (" (ya tienes un «debiens» que no es el puente: se sustituiría sólo si lo aceptas)"
-                 if existente is not None and not es_del_puente(existente) else "")
+                 if existente is not None and not es_del_puente(existente)
+                 else "" if sabido else " (no revisé si ya tienes un «debiens»: se revisa al instalar)")
         return True, f"{nombre_de(cmd)}: se registraría con «{texto}»{extra}"
     if existente is not None:
         correr(quitar)

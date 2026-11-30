@@ -118,6 +118,18 @@ def _cli(existente: str | None):
 
 
 class Cli(unittest.TestCase):
+    """Nunca se lee la configuración real de los asistentes de quien corre las pruebas."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.tmp.name, "CODEX_HOME": self.tmp.name})
+        self._env.start()
+        Path(self.tmp.name, ".claude.json").write_text("{ ilegible a propósito")  # así se pregunta a `mcp get` (falso)
+
+    def tearDown(self):
+        self._env.stop()
+        self.tmp.cleanup()
+
     def test_claude_y_codex(self):
         hechos, correr = _cli(None)
         with mock.patch.object(a, "existente_codex", return_value=None):
@@ -132,7 +144,7 @@ class Cli(unittest.TestCase):
             n = len(hechos)
             ok, texto = a.registrar_cli("claude", "/b/claude", ["/b/obed-puente"], CONF, ensayo=True, correr=correr)
             self.assertIn("se registraría", texto)
-            self.assertTrue(all(h[1:3] == ["mcp", "get"] for h in hechos[n:]))  # el ensayo sólo mira
+            self.assertEqual(hechos[n:], [])  # el ensayo no corre nada
 
     def test_claude_con_un_debiens_ajeno(self):
         ajeno = "debiens:\n  Type: http\n  URL: https://app.debiens.com.mx/api/mcp\n"
@@ -141,8 +153,10 @@ class Cli(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("no lo toqué", texto)
         self.assertFalse([h for h in hechos if h[1:3] in (["mcp", "remove"], ["mcp", "add"])])
+        n = len(hechos)
         ok, texto = a.registrar_cli("claude", "/b/claude", ["/b/obed-puente"], CONF, correr=correr, ensayo=True)
-        self.assertIn("se sustituiría sólo si lo aceptas", texto)
+        self.assertIn("se revisa al instalar", texto)  # el ensayo no le pregunta a Claude Code
+        self.assertEqual(len(hechos), n)
         ok, _ = a.registrar_cli("claude", "/b/claude", ["/b/obed-puente"], CONF, correr=correr,
                                 preguntar=lambda x: True)
         self.assertTrue(ok)
