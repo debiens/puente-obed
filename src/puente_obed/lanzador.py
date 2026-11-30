@@ -23,6 +23,7 @@ import json
 import os
 import queue
 import re
+import select
 import signal
 import subprocess
 import threading
@@ -77,7 +78,13 @@ def escribir_reglas(carpeta: str) -> Path:
     carpeta_cfg = cfgmod.asegurar_carpeta_config()
     texto = asistentes.reglas(carpeta).replace(asistentes.INICIO, "").replace(asistentes.FIN, "").strip() + "\n" + (
         "- Te escriben desde la ventana de Obed en DeBiens. Los permisos que pidas los contesta la persona ahí; si te "
-        "niega uno, no insistas por otro camino.\n")
+        "niega uno, no insistas por otro camino.\n"
+        "- Un comando o pedido de permiso que lleve una credencial (una llave o un token, `NOMBRE_KEY=…`, `TOKEN=…`, "
+        "`password: …`, `https://usuario:clave@…`) o caracteres que no se ven se NIEGA sin preguntar: la persona tiene "
+        "que poder ver entero lo que aprueba. No pongas secretos en un comando; si hace falta uno, dile a la persona "
+        "que lo corra ella en su terminal.\n"
+        "- No crees ni cambies la configuración de los asistentes en la carpeta (CLAUDE.md, AGENTS.md, .claude/, "
+        ".codex/, .vscode/, .mcp.json, .git/hooks, .git/config…): el puente lo mueve a cuarentena al terminar.\n")
     destino = carpeta_cfg / "espejo-reglas.md"
     cfgmod.escribir_atomico(destino, texto.encode("utf-8"), 0o600)
     return destino
@@ -105,7 +112,8 @@ def reglas_de_configuracion() -> list[str]:
             patrones.append(f"**/{g}")
         if nombre.startswith(".") and "." not in nombre[1:]:
             patrones.append(f"**/{nombre}/**")  # .claude, .codex, .vscode…: todo lo de dentro
-    patrones += ["**/*mcp*.json", "**/*mcp*.jsonc", "**/*mcp*.toml"]
+    patrones += ["**/*mcp*.json", "**/*mcp*.jsonc", "**/*mcp*.toml",
+                 "**/.git/hooks/**", "**/.git/config"]  # lo de git que corre solo (la cuarentena también lo vigila)
     vistos: set[str] = set()
     unicos = [x for x in patrones if not (x in vistos or vistos.add(x))]
     return [f"{herramienta}({p})" for p in unicos for herramienta in ("Edit", "Write")]
@@ -176,12 +184,22 @@ def seguro(args: list[str]) -> bool:
     return _seguro_en_windows(args[0], args)
 
 
-def problema_config_codex(ruta: Path | None = None) -> str | None:
-    """Codex lee su propia configuración (`$CODEX_HOME/config.toml`, o `~/.codex/config.toml`) aunque lo lance el
-    puente. Si ahí le dan más de lo que el chat permite —otros servidores MCP, más carpetas para escribir, internet
-    para sus comandos, acceso total— o no se puede revisar, Codex no se usa desde el chat. None si todo está bien (o
-    si no hay archivo)."""
-    ruta = ruta or asistentes.ruta_codex()
+def problema_config_codex(ruta: Path | None = None, carpeta: str | os.PathLike | None = None) -> str | None:
+    """Codex lee su propia configuración (`$CODEX_HOME/config.toml`, o `~/.codex/config.toml`) y la del proyecto
+    (`<carpeta de trabajo>/.codex/config.toml`) aunque lo lance el puente. Si en alguna le dan más de lo que el chat
+    permite —otros servidores MCP, más carpetas para escribir, internet para sus comandos, acceso total— o no se puede
+    revisar, Codex no se usa desde el chat. None si todo está bien (o si no hay archivos)."""
+    rutas = [ruta or asistentes.ruta_codex()]
+    if carpeta:
+        rutas.append(Path(carpeta) / ".codex" / "config.toml")
+    for r in rutas:
+        problema = _problema_un_config_codex(r)
+        if problema:
+            return problema
+    return None
+
+
+def _problema_un_config_codex(ruta: Path) -> str | None:
     donde = cfgmod.casa_corta(ruta)
     try:
         texto = ruta.read_text(encoding="utf-8")
@@ -278,6 +296,9 @@ class Proceso:
         self._entrada_abierta = True
         self._err = bytearray()
         self._err_cerrojo = threading.Lock()
+        # Para soltar los tubos aunque algo que escapó del grupo los tenga abiertos: los hilos que leen miran esto cada
+        # medio segundo (POSIX) y terminan; así no queda un hilo colgado por pedido.
+        self._dejar_de_leer = threading.Event()
         self._hilo_err = threading.Thread(target=self._leer_err, daemon=True)
         self._hilo_err.start()
         self._lector: threading.Thread | None = None
@@ -317,21 +338,45 @@ class Proceso:
     def pid(self) -> int:
         return self.p.pid
 
-    def _leer_err(self) -> None:
-        f = self.p.stderr
-        leer = getattr(f, "read1", f.read)
-        while True:
+    def _trozos(self, f):
+        """Lo que llega por un tubo, en trozos. En POSIX se espera con `select` de medio segundo en medio segundo, para
+        poder dejar de leer cuando `_dejar_de_leer` se enciende. En Windows (`select` no sirve con tubos) se lee
+        bloqueando: ahí un tubo que alguien escapado deja abierto sí deja el hilo esperando."""
+        if os.name != "posix":  # pragma: no cover - Windows
+            leer = getattr(f, "read1", f.read)
+            while True:
+                try:
+                    b = leer(65536)
+                except (OSError, ValueError):
+                    return
+                if not b:
+                    return
+                yield b
+        try:
+            fd = f.fileno()
+        except (OSError, ValueError):
+            return
+        while not self._dejar_de_leer.is_set():
             try:
-                b = leer(65536)
+                listos, _, _ = select.select([fd], [], [], 0.5)
+                if not listos:
+                    continue
+                b = os.read(fd, 65536)
             except (OSError, ValueError):
                 return
             if not b:
-                _cerrar(f)
                 return
-            with self._err_cerrojo:
-                self._err += b
-                if len(self._err) > TOPE_STDERR:
-                    del self._err[:len(self._err) - TOPE_STDERR]
+            yield b
+
+    def _leer_err(self) -> None:
+        try:
+            for b in self._trozos(self.p.stderr):
+                with self._err_cerrojo:
+                    self._err += b
+                    if len(self._err) > TOPE_STDERR:
+                        del self._err[:len(self._err) - TOPE_STDERR]
+        finally:
+            _cerrar(self.p.stderr)
 
     def final_stderr(self) -> str:
         self._hilo_err.join(1.0)
@@ -381,13 +426,23 @@ class Proceso:
         cola: queue.Queue = queue.Queue(maxsize=64)
         fin = object()
 
+        def poner(x) -> bool:
+            while not self._dejar_de_leer.is_set():
+                try:
+                    cola.put(x, timeout=0.5)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
         def leer() -> None:
             try:
                 for x in self._renglones_crudos():
-                    cola.put(x)
+                    if not poner(x):
+                        return
             finally:
                 _cerrar(self.p.stdout)  # nadie más lee este tubo: se suelta aquí, aunque el turno ya no espere
-                cola.put(fin)
+                poner(fin)
 
         self._lector = threading.Thread(target=leer, daemon=True)
         self._lector.start()
@@ -399,6 +454,7 @@ class Proceso:
                 x = cola.get(timeout=0.2)
             except queue.Empty:
                 if limite is not None and time.monotonic() >= limite:
+                    self._dejar_de_leer.set()  # el hilo lector termina y suelta el tubo
                     return
                 continue
             if x is fin:
@@ -406,33 +462,42 @@ class Proceso:
             yield x
 
     def _renglones_crudos(self):
-        f = self.p.stdout
-        while True:
-            try:
-                linea = f.readline(TOPE_RENGLON + 1)
-            except (OSError, ValueError):
-                return
-            if not linea:
-                return
-            if len(linea) > TOPE_RENGLON and not linea.endswith(b"\n"):
-                while not linea.endswith(b"\n"):
-                    try:
-                        linea = f.readline(TOPE_RENGLON + 1)
-                    except (OSError, ValueError):
-                        return
-                    if not linea:
-                        return
-                yield None
-                continue
-            yield linea
+        """Arma los renglones con los trozos. Uno de más de `TOPE_RENGLON` se tira entero (sin juntarlo en memoria) y
+        en su lugar sale `None`."""
+        buf = bytearray()
+        tirando = False  # se está tirando un renglón demasiado largo
+        for trozo in self._trozos(self.p.stdout):
+            desde = len(buf)
+            buf += trozo
+            while True:
+                i = buf.find(b"\n", desde)
+                if i < 0:
+                    if len(buf) > TOPE_RENGLON:
+                        buf.clear()
+                        tirando = True
+                    break
+                linea = bytes(buf[:i + 1])
+                del buf[:i + 1]
+                desde = 0
+                if tirando or len(linea) - 1 > TOPE_RENGLON:
+                    tirando = False
+                    yield None
+                else:
+                    yield linea
+        if tirando:
+            yield None
+        elif buf:
+            yield bytes(buf)
 
     def cerrar(self) -> None:
-        """Suelta los tubos cuando el proceso ya terminó. Un tubo que todavía lee un hilo (porque algo escapado lo
-        tiene abierto) se deja: cerrarlo esperaría a ese hilo."""
+        """Suelta los tubos cuando el proceso ya terminó: los hilos que leen dejan de esperar (aunque algo que escapó
+        del grupo los tenga abiertos) y cada uno cierra el suyo."""
         self.cerrar_entrada()
         self._hilo_err.join(1.0)
+        self._dejar_de_leer.set()
+        self._hilo_err.join(1.0)
         if self._lector is not None:
-            self._lector.join(0.5)
+            self._lector.join(1.0)
         for f, hilo in ((self.p.stdout, self._lector), (self.p.stderr, self._hilo_err)):
             if hilo is not None and hilo.is_alive():
                 continue

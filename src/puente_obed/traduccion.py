@@ -80,17 +80,26 @@ def recortar(t: str, tope: int) -> str:
     return t if len(t) <= tope else t[:max(0, tope - len(RECORTADO))] + RECORTADO
 
 
-# Lo que no se ve en una pantalla y cambia lo que se lee: controles (salvo salto de línea, tabulador y el \r de un \r\n),
-# marcas de dirección (texto «al revés») y caracteres de ancho cero.
-_NO_SE_VE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064"
-                       "\u2066-\u2069\ufeff]|\r(?!\n)")
+# Lo que no se ve en una pantalla y cambia lo que se lee. La MISMA lista que `lib/saneado` de DeBiens
+# (`quitarInvisibles`): controles (salvo salto de línea, tabulador y el \r de un \r\n), los de formato, uso privado y
+# sustitutos (por categoría, abajo), los «ignorables por omisión» de Unicode (ancho cero, marcas de dirección, selectores
+# de variante, etiquetas U+E0000–E0FFF, rellenos de Hangul U+115F/U+1160/U+3164/U+FFA0, U+180B–180F…) y U+16FE4 y
+# U+1D159; además los separadores de renglón y de párrafo (U+2028/U+2029) y el blanco de braille (U+2800), que se ve como
+# un espacio sin serlo: en la duda, se niega.
+_NO_SE_VE = re.compile(
+    "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f"
+    "\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u2800\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufff8"
+    "\\U00016fe4\\U0001bca0-\\U0001bca3\\U0001d159\\U0001d173-\\U0001d17a\\U000e0000-\\U000e0fff]|\\r(?!\\n)")
+_CATEGORIAS_INVISIBLES = ("Cf", "Co", "Cs")
 
 
 def se_ensena_entero(t: str) -> bool:
-    """¿Este texto se ve en pantalla tal cual es? No, si lleva controles, marcas de dirección o caracteres de ancho
-    cero (con ellos, lo que la persona lee y lo que corre serían dos cosas distintas), o algo que `limpiar` cambiaría
-    (un NUL, un sustituto suelto)."""
-    return not _NO_SE_VE.search(t) and limpiar(t) == t
+    """¿Este texto se ve en pantalla tal cual es? No, si lleva controles, caracteres invisibles o de formato (marcas
+    de dirección, ancho cero, etiquetas…) —con ellos, lo que la persona lee y lo que corre serían dos cosas distintas—,
+    o algo que `limpiar` cambiaría (un NUL, un sustituto suelto)."""
+    if _NO_SE_VE.search(t) or limpiar(t) != t:
+        return False
+    return not any(unicodedata.category(c) in _CATEGORIAS_INVISIBLES for c in t if ord(c) > 0x7f)
 
 
 def para_terminal(t: object, tope: int = 200) -> str:

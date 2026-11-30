@@ -66,6 +66,14 @@ EMPIEZA_DE_CERO = "Tu asistente empieza sin recordar lo anterior: {}."
 CODEX_SIN_COMANDOS = ("Codex corre comandos sin preguntar y esta computadora tiene el chat sin comandos: "
                       "obed-puente comandos si")
 NO_SE_ENSENA = "el pedido lleva algo que parece una credencial o no se puede enseñar entero"
+FOTO_INCOMPLETA = ("Tu carpeta de trabajo no se pudo revisar entera (tiene más de 100,000 archivos y carpetas o más de 24 "
+                   "niveles, o una carpeta que no se deja leer o que cambió mientras se revisaba). Por seguridad, el chat "
+                   "no corre pedidos hasta que la ordenes o elijas otra más chica («obed-puente carpeta»).")
+NO_PUDE_AISLAR = ("No pude poner en cuarentena {} (una carpeta del camino dejó de serlo, o no se pudo mover). Por "
+                  "seguridad, el chat no corre pedidos hasta que lo revises en la carpeta de trabajo.")
+DESDE_EL_ULTIMO = ("Desde el último pedido, algo (un pedido que no terminó, un programa o tú) creó o cambió configuración "
+                   "de asistentes en la carpeta de trabajo")
+POR_EL_ASISTENTE = "Tu asistente creó o cambió configuración de asistentes en la carpeta de trabajo"
 NEGAR = {
     "pantalla": "La persona no lo permitió desde DeBiens.",
     "sin_respuesta": "Nadie contestó este permiso en DeBiens en 15 minutos: se negó.",
@@ -193,6 +201,49 @@ class MapaSesiones:
             cfgmod.escribir_atomico(self.ruta, json.dumps(self._datos, ensure_ascii=False).encode("utf-8"), 0o600)
         except OSError:
             pass  # sin el mapa, el siguiente pedido empieza de cero; no tumba el turno
+
+
+class FotosGuardadas:
+    """`espejo-fotos.json` (0600) en la carpeta de configuración: la última foto limpia de la configuración de
+    asistentes de cada carpeta de trabajo (10 como mucho). Es la línea base: se guarda al empezar y al terminar cada
+    pedido, y se compara al empezar el siguiente y al abrir el chat (así, si el puente se cae a mitad de un pedido, lo
+    que ese pedido dejó se ve al volver)."""
+
+    TOPE = 10
+
+    def __init__(self, ruta: Path) -> None:
+        self.ruta = Path(ruta)
+        self._cerrojo = threading.Lock()
+
+    def _todo(self) -> dict:
+        try:
+            if self.ruta.is_symlink():
+                return {}
+            d = json.loads(self.ruta.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    @staticmethod
+    def _clave(carpeta: str) -> str:
+        return os.path.normcase(os.path.normpath(carpeta))
+
+    def leer(self, carpeta: str) -> cuarentena.Foto | None:
+        with self._cerrojo:
+            return cuarentena.Foto.de_dict(self._todo().get(self._clave(carpeta)))
+
+    def guardar(self, carpeta: str, foto: cuarentena.Foto) -> None:
+        with self._cerrojo:
+            d = self._todo()
+            d.pop(self._clave(carpeta), None)
+            d[self._clave(carpeta)] = {**foto.a_dict(), "cuando": time.time()}
+            while len(d) > self.TOPE:
+                d.pop(next(iter(d)))
+            try:
+                self.ruta.parent.mkdir(parents=True, exist_ok=True)
+                cfgmod.escribir_atomico(self.ruta, json.dumps(d, ensure_ascii=False).encode("utf-8"), 0o600)
+            except OSError:
+                pass
 
 
 def _misma_carpeta(a: str, b: str) -> bool:
@@ -334,18 +385,41 @@ class Turno:
         try:
             prep = self._preparar()
             if prep is not None:
-                if self._una_corrida(prep) == "de_cero":
-                    self.e.mapa.quitar(self.sesion)
-                    prep["seguir"] = None
-                    prep["nota"] = EMPIEZA_DE_CERO.format("no encontró la conversación de antes en esta computadora")
-                    prep["args"] = self._args(prep, None)
-                    self._una_corrida(prep)
+                # ★ Dos pedidos no corren a la vez en la misma carpeta: la foto y la cuarentena de uno nunca ven a medias
+                #   lo que escribe el otro (y la línea base es una sola).
+                cerrojo = self.e.cerrojo_de(prep["carpeta"])
+                if not self._esperar_carpeta(cerrojo):
+                    if not self.cerrado:
+                        self.emitir(self._fin_detenido())
+                    return
+                try:
+                    if self._una_corrida(prep) == "de_cero":
+                        self.e.mapa.quitar(self.sesion)
+                        prep["seguir"] = None
+                        prep["nota"] = EMPIEZA_DE_CERO.format("no encontró la conversación de antes en esta computadora")
+                        prep["args"] = self._args(prep, None)
+                        self._una_corrida(prep)
+                finally:
+                    cerrojo.release()
         except Exception as e:  # un turno nunca se queda sin su `fin`
             self.emitir(tr.fin_error(f"Algo falló en el Puente de Obed ({type(e).__name__})."))
         finally:
             self.e.resolver_permisos(self, "negar", "detenido")
             self.terminado = True
             self.e.turno_terminado(self)
+
+    def _esperar_carpeta(self, cerrojo: threading.Lock) -> bool:
+        avisado = False
+        while not cerrojo.acquire(timeout=0.2):
+            if self.detenido or self.cerrado or self.e.parar.is_set():
+                return False
+            if not avisado:
+                avisado = True
+                self.e.avisar("  Espera a que termine el otro pedido en esta carpeta.")
+        if self.detenido or self.cerrado:
+            cerrojo.release()
+            return False
+        return True
 
     def _fallar(self, mensaje: str) -> None:
         self.emitir(tr.fin_error(mensaje))
@@ -435,7 +509,11 @@ class Turno:
             self.emitir(tr.nota(prep["nota"]))
         if self.asistente == "codex" and not prep["seguir"]:
             self.emitir(tr.nota(CODEX_SIN_PERMISOS))
-        antes = cuarentena.foto(prep["carpeta"])  # la configuración de asistentes que había antes del pedido
+        antes = self._revisar_entre_pedidos(prep["carpeta"])  # la configuración de asistentes antes del pedido
+        if antes is None:
+            return None
+        for texto in self.e.tomar_notas_pendientes():
+            self.emitir(tr.nota(texto))
         with self.cerrojo:
             if self.detenido:
                 proc = None
@@ -518,32 +596,36 @@ class Turno:
             codigo = proc.esperar(5)
         return codigo
 
+    def _revisar_entre_pedidos(self, carpeta: str) -> cuarentena.Foto | None:
+        """Antes de lanzar: lo que cambió desde la línea base guardada (un pedido que no terminó porque el puente se
+        cayó, un proceso que escapó) va a cuarentena, y la foto limpia queda como línea base. Si la carpeta no se puede
+        revisar entera o algo no se pudo aislar, el pedido NO corre (falla cerrado)."""
+        ahora, nota, problema = self.e.revisar_carpeta(carpeta, self.e.fotos.leer(carpeta), DESDE_EL_ULTIMO)
+        if nota:
+            self.emitir(tr.nota(nota))
+        if problema or ahora is None:
+            self.e.avisar("  " + (problema or FOTO_INCOMPLETA))
+            self._fallar(problema or FOTO_INCOMPLETA)
+            return None
+        self.e.fotos.guardar(carpeta, ahora)  # si el puente se cae a mitad del pedido, se compara con esto
+        return ahora
+
     def _revisar_cuarentena(self, carpeta: str, antes: cuarentena.Foto) -> None:
-        """Lo que el pedido dejó o cambió en la configuración de los asistentes, a `.puente-obed-cuarentena/<fecha>/`
-        (con una nota en DeBiens); y si eran reglas, el bloque de Obed otra vez."""
+        """Después del pedido: lo que dejó o cambió en la configuración de los asistentes, a cuarentena (con una nota
+        en DeBiens). Si algo no se pudo revisar o aislar, la línea base sigue siendo la de antes del pedido: el
+        siguiente lo vuelve a ver y no corre mientras siga así."""
         try:
-            despues = cuarentena.foto(carpeta)
-            movidas, donde = cuarentena.aislar(carpeta, cuarentena.cambios(antes, despues))
+            despues, nota, problema = self.e.revisar_carpeta(carpeta, antes, POR_EL_ASISTENTE)
         except OSError as e:
-            self.e.avisar(f"  No pude revisar la configuración de asistentes en la carpeta ({type(e).__name__}).")
-            self.emitir(tr.nota("No pude revisar si tu asistente cambió la configuración de los asistentes en la "
-                                "carpeta de trabajo."))
-            return
-        if not (antes.completa and despues.completa):
-            self.emitir(tr.nota("Tu carpeta de trabajo es muy grande: no pude revisar toda la configuración de "
-                                "asistentes que hay en ella."))
-        if not movidas:
-            return
-        texto = ("Tu asistente creó o cambió configuración de asistentes en la carpeta de trabajo; la moví a "
-                 f"{donde}/ (ahí no tiene efecto): " + ", ".join(movidas) + ".")
-        if cuarentena.tocan_reglas(movidas):
-            try:
-                asistentes.poner_reglas(Path(carpeta))
-                texto += " Volví a poner las reglas de Obed."
-            except Exception:  # sin reglas en la carpeta el turno igual cierra (las del chat van aparte)
-                texto += " No pude volver a poner las reglas de Obed: «obed-puente carpeta» las pone."
-        self.e.avisar("  Cuarentena: " + tr.para_terminal(", ".join(movidas), 160) + f" → {donde}/")
-        self.emitir(tr.nota(texto))
+            despues, nota, problema = None, None, f"No pude revisar la carpeta de trabajo ({type(e).__name__})."
+        if nota:
+            self.emitir(tr.nota(nota))
+        if problema or despues is None:
+            self.e.avisar("  " + (problema or FOTO_INCOMPLETA))
+            self.emitir(tr.nota(problema or FOTO_INCOMPLETA))
+            self.e.fotos.guardar(carpeta, antes)
+        else:
+            self.e.fotos.guardar(carpeta, despues)
 
     # Los permisos (sólo Claude Code los pide).
     def _control(self, proc: lz.Proceso, o: dict) -> None:
@@ -638,6 +720,9 @@ class Espejo:
         self.oc = Ocultador()
         self.cliente = ClienteEspejo(self.sesion, self.oc)
         self.mapa = MapaSesiones(cfgmod.carpeta_config() / "espejo-sesiones.json")
+        self.fotos = FotosGuardadas(cfgmod.carpeta_config() / "espejo-fotos.json")
+        self._cerrojos_carpeta: dict[str, threading.Lock] = {}
+        self._notas_pendientes: list[str] = []
         self._avisar = avisar or (lambda t: print(t, flush=True))
         self._comando = comando
         self.buscar = buscar
@@ -679,12 +764,81 @@ class Espejo:
             self._avisos.add(clave)
             self.avisar(texto)
 
+    def cerrojo_de(self, carpeta: str) -> threading.Lock:
+        clave = os.path.normcase(os.path.normpath(carpeta))
+        with self.cerrojo:
+            return self._cerrojos_carpeta.setdefault(clave, threading.Lock())
+
+    def tomar_notas_pendientes(self) -> list[str]:
+        with self.cerrojo:
+            notas, self._notas_pendientes = self._notas_pendientes, []
+        return notas
+
+    def revisar_carpeta(self, carpeta: str, base: cuarentena.Foto | None, quien: str
+                        ) -> tuple[cuarentena.Foto | None, str | None, str | None]:
+        """Compara la carpeta con `base` y pone en cuarentena lo que nació o cambió en la configuración de los
+        asistentes. Devuelve (la foto de después, la nota para DeBiens, el problema que impide seguir). Sin `base` (la
+        primera vez en esta carpeta), lo que hay se toma como está."""
+        ahora = cuarentena.foto(carpeta)
+        if not ahora.completa:
+            return None, None, FOTO_INCOMPLETA
+        rutas = cuarentena.cambios(base, ahora) if base is not None else []
+        if not rutas:
+            return ahora, None, None
+        try:
+            movidas, donde, saltadas = cuarentena.aislar(carpeta, rutas)
+        except OSError:  # ni la carpeta de cuarentena se pudo hacer (o abrir la de trabajo): nada se movió
+            movidas, donde, saltadas = [], None, rutas
+        nota = None
+        if movidas:
+            nota = f"{quien}; la moví a {donde}/ (ahí no tiene efecto): " + ", ".join(movidas) + "."
+            if cuarentena.tocan_reglas(movidas):
+                try:
+                    asistentes.poner_reglas(Path(carpeta))
+                    nota += " Volví a poner las reglas de Obed."
+                except Exception:  # sin reglas en la carpeta igual se sigue (las del chat van aparte)
+                    nota += " No pude volver a poner las reglas de Obed: «obed-puente carpeta» las pone."
+            self.avisar("  Cuarentena: " + tr.para_terminal(", ".join(movidas), 160) + f" → {donde}/")
+        if saltadas:
+            # Los nombres vienen de la carpeta (los pone cualquiera): sin controles, que también van a la terminal.
+            return None, nota, NO_PUDE_AISLAR.format(tr.para_terminal(", ".join(saltadas[:10]), 300))
+        despues = cuarentena.foto(carpeta)
+        if not despues.completa:
+            return None, nota, FOTO_INCOMPLETA
+        return despues, nota, None
+
+    def revisar_al_arrancar(self) -> None:
+        """Al abrir el chat: lo que cambió en la carpeta desde la última línea base (por ejemplo, el puente se cayó a
+        mitad de un pedido) va a cuarentena antes de aceptar nada. La nota sale en el siguiente pedido."""
+        try:
+            carpeta = str(comprobar_raiz_guardada(cfgmod.leer_config().carpeta))
+        except (ErrorCarpeta, cfgmod.ErrorConfig, OSError):
+            return
+        if not os.path.isdir(carpeta):
+            return
+        with self.cerrojo_de(carpeta):
+            try:
+                ahora, nota, problema = self.revisar_carpeta(carpeta, self.fotos.leer(carpeta), DESDE_EL_ULTIMO)
+            except OSError as e:
+                ahora, nota, problema = None, None, f"No pude revisar la carpeta de trabajo ({type(e).__name__})."
+            if nota:
+                with self.cerrojo:
+                    self._notas_pendientes.append(nota)
+            if problema or ahora is None:
+                self.avisar(problema or FOTO_INCOMPLETA)
+            else:
+                self.fotos.guardar(carpeta, ahora)
+
     def problema_codex(self) -> str | None:
         """Por qué Codex no se usa desde el chat en esta computadora, o None. Codex no pregunta antes de correr un
         comando: sin comandos encendidos, no; y con una configuración suya que le da de más, tampoco."""
         if not self.comandos:
             return CODEX_SIN_COMANDOS
-        return lz.problema_config_codex()
+        try:
+            carpeta = cfgmod.leer_config().carpeta
+        except cfgmod.ErrorConfig:
+            carpeta = None
+        return lz.problema_config_codex(carpeta=carpeta)
 
     def cargar_secretos(self) -> None:
         """Al empezar cada turno, los valores EXACTOS que nunca salen: las sesiones de los asistentes en esta
@@ -1048,6 +1202,7 @@ class Espejo:
 
     # Arrancar y cerrar.
     def correr(self) -> int:
+        self.revisar_al_arrancar()
         self.avisar("Conectando con DeBiens…")
         cartero = threading.Thread(target=self._cartero, name="cartero", daemon=True)
         espera = threading.Thread(target=self._bucle, name="pedidos", daemon=True)
