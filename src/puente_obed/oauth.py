@@ -291,20 +291,63 @@ class Sesion:
         if not c:
             raise SinVinculo("Esta computadora no está conectada con DeBiens. Pulsa «Conectar esta computadora» en "
                              "DeBiens (Configuración › Conexiones) o corre «obed-puente conectar».")
+        if c.get("perdido"):
+            raise VinculoPerdido(PERDIDO)
         if rechazado is None and c["access_expira"] > time.time() + self.MARGEN:
             return c["access_token"]
         with Candado(cfgmod.carpeta_config() / "renovar.lock"):
             c = self.credencial()
             if not c:
                 raise SinVinculo("Esta computadora ya no está conectada con DeBiens. Vuelve a conectarla.")
+            if c.get("perdido"):
+                raise VinculoPerdido(PERDIDO)
             # Otro proceso ya renovó mientras esperábamos: se usa lo suyo.
             if c["access_token"] != rechazado and c["access_expira"] > time.time() + self.MARGEN:
                 return c["access_token"]
             meta = self.meta()
-            t = _tokens(red.post_form(meta.token, {
-                "grant_type": "refresh_token", "refresh_token": c["refresh_token"],
-                "client_id": c["client_id"], "resource": meta.recurso,
-            }))
+            try:
+                r = red.post_form(meta.token, {
+                    "grant_type": "refresh_token", "refresh_token": c["refresh_token"],
+                    "client_id": c["client_id"], "resource": meta.recurso,
+                })
+            except red.ErrorRed as e:
+                if e.sin_enviar:  # seguro que no llegó: el token de renovación sigue siendo el bueno
+                    raise ErrorVinculo("No hay conexión con DeBiens ahora mismo. Intenta en un momento.") from None
+                # ★ Pudo llegar y perderse la respuesta: DeBiens ya pudo rotar. Reintentar con el viejo sería «usarlo
+                #   dos veces», y eso revoca la conexión entera. Se da por perdida y se pide reconectar.
+                self._marcar_perdido(c)
+                raise VinculoPerdido(CORTADA) from None
+            if r.estado != 200:
+                d = r.json()
+                if isinstance(d, dict) and d.get("error") == "invalid_grant":
+                    self._marcar_perdido(c)
+                    raise VinculoPerdido(PERDIDO)
+                # 4xx/5xx que no son «ya no vale»: DeBiens no rotó (su renovación es una sola transacción).
+                raise ErrorVinculo(f"DeBiens no pudo renovar el vínculo ahora (contestó {r.estado}). Intenta en un "
+                                   "momento.")
+            try:
+                t = _tokens(r)
+            except ErrorVinculo:
+                self._marcar_perdido(c)  # contestó 200 sin una credencial que sirva: ya rotó
+                raise VinculoPerdido(CORTADA) from None
             nueva = {**c, **t}
-            self.almacen.guardar(self.origen, nueva)
+            nueva.pop("perdido", None)
+            try:
+                self.almacen.guardar(self.origen, nueva)  # ANTES de soltar el candado
+            except Exception:
+                raise VinculoPerdido("DeBiens renovó el vínculo pero no pude guardarlo en esta computadora. Vuelve a "
+                                     "conectarla (botón «Conectar esta computadora» u «obed-puente conectar».") from None
             return nueva["access_token"]
+
+    def _marcar_perdido(self, c: dict) -> None:
+        try:
+            self.almacen.guardar(self.origen, {**c, "perdido": True})
+        except Exception:
+            pass
+
+
+PERDIDO = ("El vínculo de esta computadora ya no sirve (venció o se revocó). Vuelve a conectarla: botón «Conectar "
+           "esta computadora» en DeBiens u «obed-puente conectar».")
+CORTADA = ("Se cortó la renovación del vínculo y DeBiens pudo haberlo cambiado a medias. Para no arriesgar tu conexión, "
+           "esta computadora lo da por perdido: vuelve a conectarla (botón «Conectar esta computadora» en DeBiens u "
+           "«obed-puente conectar»).")

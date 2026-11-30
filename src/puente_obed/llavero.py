@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
+import sys
 import time
 from pathlib import Path
 
@@ -76,10 +78,29 @@ class AlmacenMemoria(Almacen):
         self.datos.pop(origen, None)
 
 
+def preparar_dbus(entorno: dict | None = None) -> None:
+    """Linux: el llavero (Secret Service) se alcanza por el bus de la sesión. Algunos asistentes (Codex) arrancan sus
+    servidores con un entorno reducido, sin DBUS_SESSION_BUS_ADDRESS ni XDG_RUNTIME_DIR; si faltan y existe el bus de
+    siempre de esta persona (`/run/user/<uid>/bus`), se usa ése. Sólo agrega lo que falta; nunca cambia lo que hay."""
+    env = os.environ if entorno is None else entorno
+    if not sys.platform.startswith("linux") or env.get("DBUS_SESSION_BUS_ADDRESS"):
+        return
+    dir_runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    bus = os.path.join(dir_runtime, "bus")
+    try:
+        st = os.stat(bus)
+    except OSError:
+        return
+    if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid():
+        env.setdefault("XDG_RUNTIME_DIR", dir_runtime)
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
+
 class AlmacenLlavero(Almacen):
     descripcion = "el llavero del sistema"
 
     def _keyring(self):
+        preparar_dbus()
         try:
             import keyring  # tarde: las pruebas corren sin la librería
             from keyring.errors import KeyringError  # noqa: F401

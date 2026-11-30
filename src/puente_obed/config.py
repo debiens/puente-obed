@@ -13,6 +13,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -157,14 +158,17 @@ def guardar_config(cfg: Config) -> Path:
 
 
 def escribir_atomico(destino: Path, datos: bytes, modo: int = 0o600) -> None:
-    """Escribe en un temporal del mismo directorio y lo pone en su lugar de un golpe (nunca queda a medias)."""
-    tmp = destino.with_name(f".{destino.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), modo)
+    """Escribe en un temporal NUEVO e imprevisible del mismo directorio (`mkstemp`: exclusivo, 0600) y lo pone en su
+    lugar de un golpe: nunca queda a medias, y nadie puede plantar el temporal de antemano."""
+    destino = Path(destino)
+    fd, tmp = tempfile.mkstemp(dir=str(destino.parent), prefix=f".{destino.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(datos)
             f.flush()
             os.fsync(f.fileno())
+            if os.name == "posix":
+                os.fchmod(f.fileno(), modo)
         os.replace(tmp, destino)
     finally:
         try:

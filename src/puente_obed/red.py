@@ -22,7 +22,13 @@ AGENTE = f"puente-obed/{VERSION}"
 
 
 class ErrorRed(RuntimeError):
-    """No hubo respuesta (sin internet, tiempo agotado, certificado malo)."""
+    """No hubo respuesta (sin internet, tiempo agotado, certificado malo). `sin_enviar`: seguro que la petición NO
+    llegó (no se resolvió el nombre, se negó la conexión, certificado malo). Si es False, pudo llegar y perderse la
+    respuesta: importa al renovar, porque el servidor ya pudo haber rotado el token."""
+
+    def __init__(self, mensaje: str, *, sin_enviar: bool = False) -> None:
+        super().__init__(mensaje)
+        self.sin_enviar = sin_enviar
 
 
 @dataclass
@@ -34,7 +40,7 @@ class Respuesta:
     def json(self) -> object:
         try:
             return json.loads(self.cuerpo.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             return None
 
     def cabecera(self, nombre: str) -> str:
@@ -66,7 +72,8 @@ def peticion(metodo: str, url: str, *, cabeceras: dict | None = None, datos: byt
         resp = e
     except (urllib.error.URLError, OSError, ValueError) as e:
         motivo = getattr(e, "reason", e)
-        raise ErrorRed(f"No hubo respuesta de {_host(url)} ({type(motivo).__name__}).") from None
+        raise ErrorRed(f"No hubo respuesta de {_host(url)} ({type(motivo).__name__}).",
+                       sin_enviar=_no_llego(motivo)) from None
     try:
         cuerpo = resp.read(tope + 1) if resp.fp is not None else b""
     except OSError:
@@ -99,6 +106,14 @@ def post_json(url: str, cuerpo: object, *, cabeceras: dict | None = None, tiempo
 def post_form(url: str, campos: dict, *, tiempo: float = 30.0) -> Respuesta:
     h = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
     return peticion("POST", url, cabeceras=h, datos=urlencode(campos).encode("ascii"), tiempo=tiempo)
+
+
+def _no_llego(motivo: object) -> bool:
+    """¿Seguro que la petición no salió? Nombre sin resolver, conexión negada o inalcanzable, certificado malo."""
+    import socket
+
+    return isinstance(motivo, (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)) or (
+        isinstance(motivo, OSError) and getattr(motivo, "errno", None) in (101, 113, 10051, 10065))
 
 
 def _host(url: str) -> str:

@@ -14,6 +14,8 @@ from typing import BinaryIO, Callable
 
 from puente_obed import VERSION
 from puente_obed import herramientas as hmod
+from puente_obed.candado import CandadoOcupado
+from puente_obed.llavero import SinLlavero
 from puente_obed.oauth import ErrorVinculo, SinVinculo
 from puente_obed.red import ErrorRed
 from puente_obed.remoto import ErrorRemoto, Remoto
@@ -53,7 +55,7 @@ class ServidorLocal:
                 continue
             try:
                 msg = json.loads(linea.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 self._escribir(salida, _mal(None, -32700, "JSON no válido."))
                 continue
             if isinstance(msg, list):
@@ -115,6 +117,8 @@ class ServidorLocal:
                 instrucciones = str(r.get("instructions") or "")[:8000]
             except SinVinculo:
                 instrucciones = SIN_VINCULO
+            except (SinLlavero, CandadoOcupado) as e:
+                instrucciones = f"{_texto_sin_vinculo(e)} Mientras, sólo funcionan las herramientas de carpeta."
             except (ErrorVinculo, ErrorRemoto, ErrorRed) as e:
                 instrucciones = f"(DeBiens no contestó al iniciar: {e})"
         else:
@@ -134,7 +138,9 @@ class ServidorLocal:
             return locales
         try:
             remotas = self.remoto.llamar("tools/list", {}).get("tools") or []
-        except SinVinculo:
+        except (SinVinculo, SinLlavero, CandadoOcupado) as e:
+            if not isinstance(e, SinVinculo):
+                self.aviso(_texto_sin_vinculo(e))
             return locales
         except (ErrorVinculo, ErrorRemoto, ErrorRed) as e:
             self.aviso(f"no pude pedir las herramientas de DeBiens: {e}")
@@ -162,8 +168,16 @@ class ServidorLocal:
             return self.remoto.llamar("tools/call", {"name": nombre, "arguments": args})
         except SinVinculo:
             return {"content": [{"type": "text", "text": SIN_VINCULO}], "isError": True}
+        except (SinLlavero, CandadoOcupado) as e:
+            return {"content": [{"type": "text", "text": _texto_sin_vinculo(e)}], "isError": True}
         except (ErrorVinculo, ErrorRemoto, ErrorRed) as e:
             return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+
+
+def _texto_sin_vinculo(e: Exception) -> str:
+    if isinstance(e, CandadoOcupado):
+        return "Otra ventana de tu asistente está renovando el vínculo con DeBiens. Intenta de nuevo en un momento."
+    return str(e)
 
 
 def _mal(ident: object, codigo: int, mensaje: str) -> dict:
