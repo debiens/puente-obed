@@ -218,10 +218,18 @@ puente se cerró a mitad de un pedido, o si algo cambió esa configuración entr
 editor, por ejemplo VS Code en `.vscode/`), va igual a cuarentena. Se recorre sin seguir enlaces: si una carpeta del
 camino se cambia por un enlace, el puente no lo sigue, no trae nada de fuera y te avisa.
 
+Con git: los ganchos de ejemplo (`.git/hooks/*.sample`, que git nunca corre) no cuentan, y un `.git/config` que sólo
+cambió en **remotos, ramas o datos de usuario** (lo que hacen `git remote add` o `git push -u`) **se queda** en su
+lugar, para no dejar el repositorio sin remotos. Si cambió en cualquier otra cosa (`core.hooksPath`, `core.fsmonitor`,
+`core.sshCommand`, alias, filtros, `include`…), o en algo que el puente no entiende, va a cuarentena: devuélvelo a mano
+si era tuyo. Lo de `.vscode/` siempre va a cuarentena (sus tareas y ajustes pueden correr cosas al abrir la carpeta).
+
 Si la carpeta de trabajo **no se puede revisar entera** (más de 100,000 archivos y carpetas, más de 24 niveles, o una
 carpeta que no se deja leer), o algo no se pudo poner en cuarentena, **el chat no corre pedidos** hasta que lo
-arregles (te lo dice en DeBiens y en la terminal): por eso conviene una carpeta de trabajo sólo para DeBiens, sin
-proyectos grandes dentro.
+arregles (te lo dice en DeBiens y en la terminal). Aun así, el puente revisa directamente los nombres de la lista en la
+raíz de la carpeta y lo de `.git`, y aísla lo que haya cambiado ahí; pero en lo demás **puede haber configuración nueva
+activa** que no alcanzó a ver. Por eso conviene una carpeta de trabajo sólo para DeBiens, sin proyectos grandes
+dentro.
 
 Esto reduce mucho que lo que deje un pedido le dé órdenes al siguiente (o a tu asistente en la terminal), pero no lo
 garantiza: el puente sólo vigila los nombres de esa lista, y lo demás de la carpeta es tuyo y de tu asistente.
@@ -260,6 +268,12 @@ de la carpeta de trabajo (`.codex/config.toml`). Si en alguna le das más de lo 
 (`sandbox_mode = "danger-full-access"`, también en el perfil activo)—, o si el puente no la puede revisar (un archivo
 que no se entiende, o un Python anterior a 3.11, que no trae con qué leerla), Codex no se ofrece en el chat y un pedido
 para él se rechaza diciendo por qué. Codex en tu terminal sigue igual.
+
+Esas configuraciones las podría plantar un asistente, así que el puente las lee con cuidado: **sin seguir enlaces**
+(tampoco una carpeta `.codex` que sea un enlace), sin quedarse esperando si en su lugar hay algo que no es un archivo
+normal (una tubería) y sólo hasta 256 KB. Si tu `config.toml` es un enlace (por ejemplo, porque lo manejas con un
+programa de *dotfiles*), no es un archivo normal o pasa de 256 KB, Codex no se ofrece en el chat. Lo mismo vale para
+lo que el puente lee de sus propios archivos y de las sesiones de tus asistentes: nada de eso lo puede colgar.
 
 **Si se va el internet.** El puente vuelve a intentar solo (cada vez espera más, hasta un minuto). Si pasan cinco
 minutos sin poder mandarle a DeBiens lo que hace tu asistente, lo detiene: no tiene caso que trabaje si no lo puedes
