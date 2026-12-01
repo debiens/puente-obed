@@ -329,9 +329,10 @@ y la conversación lo dice. Lo mismo con un esfuerzo que el modelo no admite.
 regla `ask` de Bash y PowerShell, que ningún modo salta): «Permitir» un comando en DeBiens sigue pidiendo tu código
 reciente, y el apagado de emergencia de DeBiens los sigue quitando. En «Plan» tu asistente sólo lee y propone: no
 puede salir del plan desde el chat (el puente se lo niega) ni guardar en la carpeta. En «editar», escribir un archivo
-que corre con un doble clic (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.hta`, `.exe`, `.sh`, `.command`…) también pregunta.
+que corre o se abre solo con un doble clic (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.hta`, `.exe`, `.sh`, `.command`,
+`.pyw`, `.rdp`, `.webloc`…) también pregunta.
 En **todos** los modos se niegan los archivos que el sistema sigue solo al abrir la carpeta (`.url`, `.lnk`, `.scf`,
-`desktop.ini`, las bibliotecas y conectores de búsqueda de Windows y `.code-workspace`: con el ícono en otro servidor,
+`desktop.ini`, las bibliotecas y conectores de búsqueda de Windows, los temas y `.code-workspace`: con el ícono en otro servidor,
 Windows le mandaría tu sesión), los mensajes entre sesiones de Claude Code (`SendMessage`, `ListAgents` y
 `crossSessionInbound: refuse`: un pedido no le escribe a otra sesión tuya ni la tuya recibe de otras) y los árboles de
 git nuevos (`EnterWorktree`).
@@ -340,7 +341,7 @@ git nuevos (`EnterWorktree`).
 arena. Por eso sólo se ofrece con los comandos encendidos aquí (`obed-puente comandos si`) y cada pedido a Codex pide
 tu código en DeBiens. En «sólo lee» sus comandos no cambian ningún archivo (su caja de arena de sólo lectura, que sí
 lee fuera de tu carpeta); las herramientas de carpeta del puente (`carpeta_guardar`, `descargar_documento`) sí pueden
-guardar documentos en tu carpeta, sin pisar nada. En «editar» cambia archivos dentro de tu carpeta. A Codex sólo se le
+guardar documentos en tu carpeta, sin perder la versión anterior. En «editar» cambia archivos dentro de tu carpeta. A Codex sólo se le
 pide su lista de modelos si se ofrece.
 
 **La carpeta.** ★ La recomendada es **`DeBiens/Obed` dentro de tu carpeta de Documentos** (la que dice tu sistema:

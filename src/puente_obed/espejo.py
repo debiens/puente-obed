@@ -70,7 +70,7 @@ SIN_ENTREGAR = "Se perdió la conexión con DeBiens y no podías ver ni detener 
 # (0.3.0) En «sólo lee» (★ en Codex), su caja de arena no deja cambiar ningún archivo.
 CODEX_SOLO_LEE = ("Con Codex no hay botones de permiso: lee y corre comandos sin preguntarte, en su caja de arena de sólo "
                   "lectura (que lee también fuera de tu carpeta); sus comandos no cambian ningún archivo. Las herramientas "
-                  "de carpeta del Puente de Obed sí pueden guardar documentos en tu carpeta (sin pisar nada).")
+                  "de carpeta del Puente de Obed sí pueden guardar documentos en tu carpeta (sin perder la versión anterior).")
 CODEX_SIN_PERMISOS = ("Con Codex no hay botones de permiso: trabaja sin preguntarte, pero sólo puede cambiar archivos "
                       "dentro de tu carpeta de trabajo (sus comandos corren en su caja de arena).")
 EMPIEZA_DE_CERO = "Tu asistente empieza sin recordar lo anterior: {}."
@@ -1001,7 +1001,7 @@ class Espejo:
         for a in ASISTENTES:
             # Codex sólo si se ofrece en esta computadora (con los comandos encendidos y su configuración en orden): si
             # no, ni se le pregunta (`codex debug models` sale a la red con la cuenta de la persona).
-            ofrecido = self.buscar(a) and (a != "codex" or not self.problema_codex())
+            ofrecido = self.buscar(a) and (a != "codex" or (self.comandos_plataforma and not self.problema_codex()))
             cat = self.catalogo_de(a) if ofrecido else None
             if not cat:
                 asistentes[a] = None

@@ -83,13 +83,15 @@ def _sin_mayusculas(nombre: str) -> str:
 #   el ícono en otro servidor manda el hash de la sesión de Windows; `desktop.ini`, una biblioteca o un conector de
 #   búsqueda) o que abren un editor con sus tareas (`.code-workspace`): ningún documento los necesita, se NIEGAN en todos
 #   los modos.
-_TIPOS_NEGADOS = ["url", "lnk", "scf", "library-ms", "searchconnector-ms", "code-workspace"]
+_TIPOS_NEGADOS = ["url", "lnk", "scf", "library-ms", "searchconnector-ms", "code-workspace", "theme", "themepack",
+                  "deskthemepack"]
 _NOMBRES_NEGADOS = ["desktop.ini"]
 # … y lo que corre con un doble clic (un `Pagar.bat` de señuelo): en «editar», escribirlo PREGUNTA (en los demás modos,
 #   escribir ya pregunta).
 _TIPOS_QUE_CORREN = ["bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "exe", "msi",
                      "msp", "scr", "com", "pif", "cpl", "reg", "jar", "sh", "command", "desktop", "app", "applescript",
-                     "scpt", "workflow"]
+                     "scpt", "workflow", "pyw", "rdp", "appref-ms", "iqy", "slk", "website", "terminal", "fileloc",
+                     "webloc", "inetloc"]
 
 
 def _patrones_de_archivo(tipos: list[str], nombres: list[str] = ()) -> list[str]:
