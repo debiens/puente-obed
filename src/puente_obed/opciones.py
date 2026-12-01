@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -66,8 +65,36 @@ PREGUNTA = {
     "plan": [*_COMANDOS],
 }
 # Lo que en un modo no se puede ni pedir: en «plan» nada escribe en la carpeta (tampoco las herramientas de carpeta del
-# puente, que Claude Code no cuenta como «editar»).
-NIEGA = {"preguntar": [], "solo_lee": [], "editar": [], "plan": [*_CARPETA_ESCRIBE]}
+# puente, que Claude Code no cuenta como «editar») y no se sale del plan (`ExitPlanMode`, además de que el puente lo niega).
+NIEGA = {"preguntar": [], "solo_lee": [], "editar": [], "plan": [*_CARPETA_ESCRIBE, "ExitPlanMode"]}
+# ★ (revisión de seguridad, vuelta 1) En TODOS los modos: nada de mensajes entre sesiones de Claude Code (un pedido no le
+#   escribe a otra sesión de la persona en esta computadora, ni ésta recibe los de otras: `crossSessionInbound`) ni
+#   árboles de git nuevos (`EnterWorktree` corre git sin preguntar).
+NIEGA_SIEMPRE = ["SendMessage", "ListAgents", "EnterWorktree"]
+
+
+def _sin_mayusculas(nombre: str) -> str:
+    """Un patrón que vale con cualquier mezcla de mayúsculas («url» → «[uU][rR][lL]»): los nombres de archivo de Windows
+    y de macOS no distinguen mayúsculas."""
+    return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in nombre)
+
+
+# ★ (revisión de seguridad, vuelta 1) Archivos que el sistema SIGUE solo al abrir la carpeta (un `.url` o un `.lnk` con
+#   el ícono en otro servidor manda el hash de la sesión de Windows; `desktop.ini`, una biblioteca o un conector de
+#   búsqueda) o que abren un editor con sus tareas (`.code-workspace`): ningún documento los necesita, se NIEGAN en todos
+#   los modos.
+_TIPOS_NEGADOS = ["url", "lnk", "scf", "library-ms", "searchconnector-ms", "code-workspace"]
+_NOMBRES_NEGADOS = ["desktop.ini"]
+# … y lo que corre con un doble clic (un `Pagar.bat` de señuelo): en «editar», escribirlo PREGUNTA (en los demás modos,
+#   escribir ya pregunta).
+_TIPOS_QUE_CORREN = ["bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "exe", "msi",
+                     "msp", "scr", "com", "pif", "cpl", "reg", "jar", "sh", "command", "desktop", "app", "applescript",
+                     "scpt", "workflow"]
+
+
+def _patrones_de_archivo(tipos: list[str], nombres: list[str] = ()) -> list[str]:
+    pats = [f"**/*.{_sin_mayusculas(t)}" for t in tipos] + [f"**/{_sin_mayusculas(n)}" for n in nombres]
+    return [f"{h}({p})" for p in pats for h in ("Edit", "Write")]
 # Codex: la caja de arena de cada opción.
 CAJA_CODEX = {"solo_lee": "read-only", "editar": "workspace-write"}
 
@@ -240,22 +267,50 @@ def _de_claude(modelos: object, version: object) -> dict | None:
             "esfuerzos_predeterminado": esf_pre, "modelos": out}
 
 
+def _salida_con_tope(args: list[str], *, cwd: str, env: dict, tiempo: float, tope: int) -> bytes | None:
+    """La salida de un programa del asistente, con el MISMO manejo que un pedido (`lanzador.Proceso`: su propio grupo,
+    y al vencer el tiempo se mata el árbol entero, también lo que lanzó un `.cmd` de Windows). None si falla, si tarda
+    de más o si pasa del tope."""
+    try:
+        proc = lz.Proceso(args, cwd=cwd, env=env)
+    except (lz.ErrorLanzar, OSError):
+        return None
+    proc.cerrar_entrada()
+    reloj = threading.Timer(tiempo, proc.matar)
+    reloj.daemon = True
+    reloj.start()
+    partes, total, malo = [], 0, False
+    try:
+        for linea in proc.renglones(2.0):
+            if linea is None:
+                malo = True
+                continue
+            total += len(linea)
+            if total > tope:
+                malo = True
+                proc.matar()
+                break
+            partes.append(linea)
+    finally:
+        reloj.cancel()
+        if proc.esperar(5) is None:
+            proc.matar()
+            proc.esperar(5)
+        codigo = proc.p.returncode
+        proc.cerrar()
+    return None if malo or codigo != 0 else b"".join(partes)
+
+
 def catalogo_codex(exe: str, *, cwd: str, tiempo: float = TIEMPO_CATALOGO) -> dict | None:
     """Los modelos de Codex: `codex debug models` (su catálogo, en JSON; no abre ninguna conversación). Si falla, el
     catálogo que trae el programa (`--bundled`)."""
     for extra in ([], ["--bundled"]):
-        args = [exe, "debug", "models", *extra]
-        if not lz.seguro(args):
-            return None
-        try:
-            r = subprocess.run(args, capture_output=True, timeout=tiempo, stdin=subprocess.DEVNULL, cwd=cwd,
-                               env=lz.entorno("codex", "suscripcion"), **lz._sin_ventana())
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if r.returncode != 0 or len(r.stdout) > TOPE_CATALOGO:
+        salida = _salida_con_tope([exe, "debug", "models", *extra], cwd=cwd, env=lz.entorno("codex", "suscripcion"),
+                                  tiempo=tiempo, tope=TOPE_CATALOGO)
+        if salida is None:
             continue
         try:
-            d = json.loads(r.stdout.decode("utf-8"))
+            d = json.loads(salida.decode("utf-8"))
         except (ValueError, UnicodeDecodeError, RecursionError):
             continue
         cat = _de_codex(d.get("models") if isinstance(d, dict) else None)
@@ -300,11 +355,17 @@ def _de_codex(modelos: object) -> dict | None:
 # ── Los archivos que se le pasan a Claude Code, uno por modo ─────────────────
 
 def ajustes_claude(modo: str, prohibidas: list[str]) -> dict:
-    """El `--settings` de un modo: la configuración de los asistentes NEGADA (como siempre), lo que en este modo
-    PREGUNTA (los comandos en todos), y el modo automático apagado (su clasificador aprobaría comandos sin preguntar)."""
-    return {"permissions": {"deny": [*prohibidas, *NIEGA[modo]], "ask": list(PREGUNTA[modo]),
-                            "disableAutoMode": "disable"},
-            "useAutoModeDuringPlan": False}
+    """El `--settings` de un modo: la configuración de los asistentes NEGADA (como siempre), los archivos que el sistema
+    sigue solo y los mensajes entre sesiones negados, lo que en este modo PREGUNTA (los comandos en todos; en «editar»,
+    también escribir lo que corre con un doble clic), y el modo automático apagado (su clasificador aprobaría comandos
+    sin preguntar)."""
+    pregunta = list(PREGUNTA[modo])
+    if modo == "editar":
+        pregunta += _patrones_de_archivo(_TIPOS_QUE_CORREN)
+    return {"permissions": {"deny": [*prohibidas, *NIEGA[modo], *NIEGA_SIEMPRE,
+                                     *_patrones_de_archivo(_TIPOS_NEGADOS, _NOMBRES_NEGADOS)],
+                            "ask": pregunta, "disableAutoMode": "disable"},
+            "useAutoModeDuringPlan": False, "crossSessionInbound": "refuse"}
 
 
 REGLA_DEL_MODO = {

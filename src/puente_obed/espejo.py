@@ -68,8 +68,9 @@ VUELVE_A_CONECTAR = ("DeBiens ya no reconoce esta computadora: vuelve a conectar
 SALIDA = "Se cerró el Puente de Obed en esta computadora."
 SIN_ENTREGAR = "Se perdió la conexión con DeBiens y no podías ver ni detener a tu asistente: lo detuve."
 # (0.3.0) En «sólo lee» (★ en Codex), su caja de arena no deja cambiar ningún archivo.
-CODEX_SOLO_LEE = ("Con Codex no hay botones de permiso: trabaja sin preguntarte, pero en «Automático para lo que sólo lee» "
-                  "no cambia ningún archivo (sus comandos corren en su caja de arena de sólo lectura).")
+CODEX_SOLO_LEE = ("Con Codex no hay botones de permiso: lee y corre comandos sin preguntarte, en su caja de arena de sólo "
+                  "lectura (que lee también fuera de tu carpeta); sus comandos no cambian ningún archivo. Las herramientas "
+                  "de carpeta del Puente de Obed sí pueden guardar documentos en tu carpeta (sin pisar nada).")
 CODEX_SIN_PERMISOS = ("Con Codex no hay botones de permiso: trabaja sin preguntarte, pero sólo puede cambiar archivos "
                       "dentro de tu carpeta de trabajo (sus comandos corren en su caja de arena).")
 EMPIEZA_DE_CERO = "Tu asistente empieza sin recordar lo anterior: {}."
@@ -757,6 +758,7 @@ class Espejo:
         self.catalogo_reintento = catalogo_reintento
         self._catalogos: dict[str, tuple[float, dict | None]] = {}
         self._catalogo_cerrojo = threading.Lock()
+        self._catalogo_pidiendo: dict[str, threading.Lock] = {}
         self._catalogo_envio = threading.Lock()
         self._catalogo_enviado: str | None = None
         self._catalogo_siguiente = 0.0
@@ -953,14 +955,27 @@ class Espejo:
                 pass
 
     # (0.3.0) El catálogo de cada asistente: se pide al propio asistente (nunca se inventa) y se guarda unas horas.
-    def catalogo_de(self, asistente: str, *, pedir: bool = True) -> dict | None:
-        """Lo que ofrece `asistente` en esta computadora, o None (no está, no contestó, o `pedir` es False y no se ha
-        pedido todavía). Un solo pedido a la vez."""
+    def _catalogo_guardado(self, asistente: str) -> tuple[bool, dict | None]:
+        """(vigente, valor). Una lista vale `catalogo_cada`; una que falló (None), sólo `catalogo_reintento`."""
         with self._catalogo_cerrojo:
             cuando, valor = self._catalogos.get(asistente, (None, None))
-            if cuando is not None and time.monotonic() - cuando < self.catalogo_cada:
-                return valor
-            if not pedir:
+        if cuando is None:
+            return False, None
+        dura = self.catalogo_cada if valor is not None else min(self.catalogo_cada, self.catalogo_reintento)
+        return time.monotonic() - cuando < dura, valor
+
+    def catalogo_de(self, asistente: str, *, pedir: bool = True) -> dict | None:
+        """Lo que ofrece `asistente` en esta computadora, o None (no está o no contestó). Con `pedir=False` nunca espera:
+        da lo que haya. (Revisión de seguridad, vuelta 1) Un pedido a la vez POR ASISTENTE, y el cerrojo general no se
+        sostiene mientras el asistente contesta: una lista de Codex que tarda no frena un pedido de Claude Code."""
+        vigente, valor = self._catalogo_guardado(asistente)
+        if vigente or not pedir:
+            return valor
+        with self._catalogo_cerrojo:
+            uno = self._catalogo_pidiendo.setdefault(asistente, threading.Lock())
+        with uno:
+            vigente, valor = self._catalogo_guardado(asistente)  # otro hilo pudo pedirla mientras se esperaba
+            if vigente:
                 return valor
             exe = self.buscar(asistente)
             valor = None
@@ -968,7 +983,8 @@ class Espejo:
                 cwd = str(cfgmod.asegurar_carpeta_config())
                 valor = (op.catalogo_claude(exe, cwd=cwd) if asistente == "claude"
                          else op.catalogo_codex(exe, cwd=cwd))
-            self._catalogos[asistente] = (time.monotonic(), valor)
+            with self._catalogo_cerrojo:
+                self._catalogos[asistente] = (time.monotonic(), valor)
             return valor
 
     def cuerpo_catalogo(self) -> dict:
@@ -983,7 +999,10 @@ class Espejo:
 
         asistentes: dict[str, dict | None] = {}
         for a in ASISTENTES:
-            cat = self.catalogo_de(a) if self.buscar(a) else None
+            # Codex sólo si se ofrece en esta computadora (con los comandos encendidos y su configuración en orden): si
+            # no, ni se le pregunta (`codex debug models` sale a la red con la cuenta de la persona).
+            ofrecido = self.buscar(a) and (a != "codex" or not self.problema_codex())
+            cat = self.catalogo_de(a) if ofrecido else None
             if not cat:
                 asistentes[a] = None
                 continue

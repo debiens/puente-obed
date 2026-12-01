@@ -71,9 +71,10 @@ def elegir_carpeta(ruta: str | None = None, *, ensayo: bool = False, confirmar=N
                                             == os.path.normcase(os.path.normpath(str(recomendada)))):
             if confirmar(TITULO, f"¿Dónde guarda Obed lo que crea (documentos, hojas, PDF)?\n\nLa recomendada:\n"
                                  f"{recomendada}\n\n«Sí» la usa (la crea si no existe): tu asistente podrá crear y leer "
-                                 "documentos de DeBiens SÓLO dentro de ella. «No» te deja elegir otra."):
+                                 "documentos de DeBiens SÓLO dentro de ella. «No» te deja elegir otra. Si tú no lo "
+                                 "pediste, contesta que no y cierra la siguiente ventana."):
                 if not ensayo:
-                    recomendada.mkdir(parents=True, exist_ok=True)
+                    _crear(recomendada)
                 return recomendada
     if not ruta:
         ruta = elegir("Elige la carpeta de trabajo de DeBiens (o crea una nueva)", inicial)
@@ -84,8 +85,16 @@ def elegir_carpeta(ruta: str | None = None, *, ensayo: bool = False, confirmar=N
                              "DeBiens SÓLO dentro de ella. Nada fuera de ella."):
         return None
     if not ensayo:
-        raiz.mkdir(parents=True, exist_ok=True)
+        _crear(raiz)
     return raiz
+
+
+def _crear(raiz: Path) -> None:
+    """Crea la carpeta; si el sistema no deja (permisos, disco), lo dice como cualquier otro problema de la carpeta."""
+    try:
+        raiz.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise ErrorCarpeta(f"No pude crear la carpeta {raiz} ({type(e).__name__}). Elige otra.") from None
 
 
 def cmd_carpeta(ruta: str | None, *, recomendada: bool = False) -> int:

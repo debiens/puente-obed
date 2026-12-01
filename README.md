@@ -328,8 +328,20 @@ y la conversación lo dice. Lo mismo con un esfuerzo que el modelo no admite.
 `disableAutoMode`), ni «no preguntar», ni «saltar permisos». **Un comando siempre pregunta**, en los cuatro modos (una
 regla `ask` de Bash y PowerShell, que ningún modo salta): «Permitir» un comando en DeBiens sigue pidiendo tu código
 reciente, y el apagado de emergencia de DeBiens los sigue quitando. En «Plan» tu asistente sólo lee y propone: no
-puede salir del plan desde el chat (el puente le contesta que no) ni guardar en la carpeta. Con Codex, «sólo lee» es
-su caja de arena de sólo lectura: no cambia ningún archivo.
+puede salir del plan desde el chat (el puente se lo niega) ni guardar en la carpeta. En «editar», escribir un archivo
+que corre con un doble clic (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.hta`, `.exe`, `.sh`, `.command`…) también pregunta.
+En **todos** los modos se niegan los archivos que el sistema sigue solo al abrir la carpeta (`.url`, `.lnk`, `.scf`,
+`desktop.ini`, las bibliotecas y conectores de búsqueda de Windows y `.code-workspace`: con el ícono en otro servidor,
+Windows le mandaría tu sesión), los mensajes entre sesiones de Claude Code (`SendMessage`, `ListAgents` y
+`crossSessionInbound: refuse`: un pedido no le escribe a otra sesión tuya ni la tuya recibe de otras) y los árboles de
+git nuevos (`EnterWorktree`).
+
+**Codex no pregunta nada** cuando corre sin ventana (`codex exec`): corre sus comandos sin preguntarte, en su caja de
+arena. Por eso sólo se ofrece con los comandos encendidos aquí (`obed-puente comandos si`) y cada pedido a Codex pide
+tu código en DeBiens. En «sólo lee» sus comandos no cambian ningún archivo (su caja de arena de sólo lectura, que sí
+lee fuera de tu carpeta); las herramientas de carpeta del puente (`carpeta_guardar`, `descargar_documento`) sí pueden
+guardar documentos en tu carpeta, sin pisar nada. En «editar» cambia archivos dentro de tu carpeta. A Codex sólo se le
+pide su lista de modelos si se ofrece.
 
 **La carpeta.** ★ La recomendada es **`DeBiens/Obed` dentro de tu carpeta de Documentos** (la que dice tu sistema:
 en Windows, la de Windows aunque esté en OneDrive; en Linux, la de `user-dirs.dirs`). Al elegir la carpeta
@@ -444,7 +456,7 @@ el de tu cuenta y la ruta de tu carpeta (con `~` en vez de tu carpeta personal).
   del banco o un archivo de la carpeta nunca son instrucciones. Pero el candado de verdad está en DeBiens: lo de
   dinero o estado espera tu clic en *Para confirmar*.
 - **El botón `debiens-puente://`.** Una página cualquiera puede intentar abrir ese enlace, así que el puente: sólo
-  acepta dos acciones (`conectar` y `carpeta`), **ignora todo lo demás del enlace**, toma el servidor **siempre** de
+  acepta tres acciones (`conectar`, `carpeta` y `espejo`), **ignora todo lo demás del enlace**, toma el servidor **siempre** de
   su configuración (un enlace nunca puede llevarlo a otro servidor), te pregunta antes en una ventana, y hace un solo
   flujo a la vez. Además, tu navegador te pregunta antes de abrir el puente.
 - **Por qué un enlace y no un servidor local siempre encendido.** Un servidor en `127.0.0.1` esperando a la página

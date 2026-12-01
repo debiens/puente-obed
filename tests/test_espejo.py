@@ -219,7 +219,9 @@ class DePuntaAPunta(ConEspejo):
                                 "--disallowedTools", *prohibidas, "--mcp-config", mcp, "--strict-mcp-config",
                                 "--settings", permisos, "--tools", "default", "--append-system-prompt-file", reglas])
         ajustes = json.loads(Path(permisos).read_text())
-        self.assertEqual(ajustes["permissions"]["deny"], prohibidas)
+        self.assertEqual(ajustes["permissions"]["deny"][:len(prohibidas)], prohibidas)
+        self.assertIn("SendMessage", ajustes["permissions"]["deny"])
+        self.assertEqual(ajustes["crossSessionInbound"], "refuse")
         self.assertEqual(ajustes["permissions"]["disableAutoMode"], "disable")
         self.assertIn("Bash", ajustes["permissions"]["ask"])
         self.assertIn("Read", ajustes["permissions"]["ask"])

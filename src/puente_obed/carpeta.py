@@ -157,7 +157,10 @@ def _documentos_xdg(casa: Path) -> Path | None:
         else:
             return None
         p = Path(os.path.normpath(str(p)))
-        return None if os.path.normcase(str(p)) == os.path.normcase(str(casa)) else p
+        # (revisión de seguridad, vuelta 1) Sólo DENTRO de la casa y sin ser la casa: un `user-dirs.dirs` con «/tmp»,
+        # «/» o «$HOME/..» no lleva la carpeta de Obed a otro lado.
+        casa_n, p_n = os.path.normcase(os.path.normpath(str(casa))), os.path.normcase(str(p))
+        return p if p_n != casa_n and _dentro(p_n, casa_n) else None
     return None
 
 

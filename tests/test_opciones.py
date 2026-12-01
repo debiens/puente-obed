@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -134,6 +135,22 @@ class LasBanderas(unittest.TestCase):
         self.assertIn("Write", op.ajustes_claude("solo_lee", [])["permissions"]["ask"])
         self.assertNotIn("Write", op.ajustes_claude("editar", [])["permissions"]["ask"])
         self.assertIn("mcp__debiens__carpeta_guardar", op.ajustes_claude("plan", [])["permissions"]["deny"])
+        self.assertIn("ExitPlanMode", op.ajustes_claude("plan", [])["permissions"]["deny"])
+
+    def test_lo_que_ningun_modo_deja(self):
+        """(revisión 1) En todos los modos: sin mensajes entre sesiones ni árboles de git, y nada de los archivos que el
+        sistema sigue solo al abrir la carpeta (con cualquier mezcla de mayúsculas). En «editar», escribir lo que corre con
+        un doble clic pregunta."""
+        for modo in op.MODO_CLAUDE:
+            a = op.ajustes_claude(modo, [])
+            for x in ("SendMessage", "ListAgents", "EnterWorktree", "Write(**/*.[uU][rR][lL])", "Edit(**/*.[lL][nN][kK])",
+                      "Write(**/[dD][eE][sS][kK][tT][oO][pP].[iI][nN][iI])"):
+                self.assertIn(x, a["permissions"]["deny"], (modo, x))
+            self.assertEqual(a["crossSessionInbound"], "refuse")
+        editar = op.ajustes_claude("editar", [])["permissions"]["ask"]
+        for x in ("Write(**/*.[bB][aA][tT])", "Edit(**/*.[pP][sS]1)", "Write(**/*.[hH][tT][aA])", "Write(**/*.[cC][oO][mM][mM][aA][nN][dD])"):
+            self.assertIn(x, editar)
+        self.assertNotIn("Write(**/*.[bB][aA][tT])", op.ajustes_claude("preguntar", [])["permissions"]["ask"])
 
     def test_en_windows_un_cmd_lleva_el_modelo_y_el_esfuerzo(self):
         args = lanzador.args_claude("C:\\x\\claude.cmd", "C:\\c\\mcp.json", modo="editar", modelo="opus[1m]",
@@ -188,6 +205,18 @@ class LaListaDelAsistente(unittest.TestCase):
         r.write_text(f'#!/bin/sh\nexec "{sys.executable}" -c "import time; time.sleep(60)"\n')
         cat = op.catalogo_claude(str(r), cwd=self.cwd, tiempo=1.0)
         self.assertIsNone(cat)
+
+    def test_codex_que_se_cuelga_no_deja_nada_vivo(self):
+        r = self.bin / "codex"
+        marca = Path(self.cwd) / "hijo.pid"
+        r.write_text(f'#!/bin/sh\n"{sys.executable}" -c "import time; time.sleep(60)" &\necho $! > "{marca}"\nsleep 60\n')
+        cat = op.catalogo_codex(str(r), cwd=self.cwd, tiempo=1.0)
+        self.assertIsNone(cat)
+        import time as tiempo
+        tiempo.sleep(0.5)
+        for linea in marca.read_text().split():
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(linea), 0)
 
     def test_codex_por_debug_models(self):
         cat = op.catalogo_codex(str(self.bin / "codex"), cwd=self.cwd)
@@ -260,6 +289,34 @@ class EnElChat(ConEspejo):
         self.assertTrue(self.e.mandar_catalogo())  # sin cambios: no se vuelve a mandar
         self.assertEqual(len(self.db.catalogos), n)
 
+    def test_una_lista_de_codex_lenta_no_frena_un_pedido_de_claude(self):
+        """(revisión 1) Un cerrojo por asistente, y pedir=False nunca espera."""
+        import time as tiempo
+        e = self.arrancar(catalogo_cada=3600)
+        empezo = threading.Event()
+
+        def lento(*a, **k):
+            empezo.set()
+            tiempo.sleep(3)
+            return None
+
+        with mock.patch.object(op, "catalogo_codex", lento):
+            h = threading.Thread(target=lambda: e.catalogo_de("codex"), daemon=True)
+            e._catalogos.pop("codex", None)
+            h.start()
+            self.assertTrue(empezo.wait(5))
+            t0 = tiempo.monotonic()
+            e.catalogo_de("claude", pedir=False)
+            e.catalogo_de("codex", pedir=False)
+            self.assertLess(tiempo.monotonic() - t0, 0.5)
+            h.join(10)
+
+    def test_sin_comandos_no_se_le_pregunta_a_codex(self):
+        e = self.arrancar(comandos=False)
+        cat = e.cuerpo_catalogo()
+        self.assertIsNone(cat["asistentes"]["codex"])
+        self.assertFalse([r for r in self.registros("saludo") if r.get("modo") == "codex"])
+
     def test_sin_la_ruta_del_catalogo_el_chat_sigue(self):
         self.db.catalogo_404 = True
         self.arrancar()
@@ -292,6 +349,20 @@ class LaCarpetaRecomendada(unittest.TestCase):
         self.assertEqual(carpeta_mod.carpeta_recomendada(), self.casa / "Documents" / "DeBiens" / "Obed")
         (self.casa / ".config" / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="$(rm -rf ~)/x"\n')
         self.assertEqual(carpeta_mod.carpeta_recomendada(), self.casa / "Documents" / "DeBiens" / "Obed")
+        # (revisión 1) Fuera de la casa, no: se queda en ~/Documents.
+        for fuera in ("/tmp", "/", "$HOME/..", "$HOME/../../tmp"):
+            (self.casa / ".config" / "user-dirs.dirs").write_text(f'XDG_DOCUMENTS_DIR="{fuera}"\n')
+            self.assertEqual(carpeta_mod.carpeta_recomendada(), self.casa / "Documents" / "DeBiens" / "Obed", fuera)
+
+    def test_si_no_se_puede_crear_lo_dice_sin_tumbar_nada(self):
+        bloqueada = self.casa / "Bloqueada"
+        bloqueada.mkdir()
+        os.chmod(bloqueada, 0o500)
+        try:
+            with self.assertRaises(carpeta_mod.ErrorCarpeta):
+                acciones.elegir_carpeta(str(bloqueada / "Obed"), confirmar=lambda t, x: True)
+        finally:
+            os.chmod(bloqueada, 0o700)
 
     def test_se_ofrece_primero_y_se_crea(self):
         preguntas = []
@@ -304,6 +375,7 @@ class LaCarpetaRecomendada(unittest.TestCase):
         self.assertEqual(r, carpeta_mod.carpeta_recomendada())
         self.assertTrue(r.is_dir())
         self.assertIn("La recomendada", preguntas[0])
+        self.assertIn("Si tú no lo pediste", preguntas[0])
         self.assertEqual(len(preguntas), 1)
 
     def test_no_abre_el_selector_y_pide_confiar(self):
