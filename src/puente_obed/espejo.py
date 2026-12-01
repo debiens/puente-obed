@@ -27,6 +27,7 @@ import re
 import os
 import signal
 import stat
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -322,14 +323,40 @@ class Listo:
     """(0.3.1) Un Claude Code YA ARRANCADO para el siguiente pedido de una conversación, que todavía no recibió nada:
     con sus argumentos y su entorno (`clave`), la carpeta y la foto de la carpeta de cuando arrancó."""
 
-    def __init__(self, sesion: str, clave: str, proc: lz.Proceso, carpeta: str, foto: cuarentena.Foto) -> None:
+    def __init__(self, sesion: str, clave: str, proc: lz.Proceso, carpeta: str, foto: cuarentena.Foto,
+                 identidad: tuple[int, int] | None = None) -> None:
         self.sesion = sesion
         self.clave = clave
         self.proc = proc
         self.carpeta = carpeta
         self.foto = foto
+        self.identidad = identidad  # (dispositivo, inodo) de la carpeta cuando arrancó
         self.nacio = time.monotonic()
+        self.nacio_reloj = time.time()
         self.reloj: threading.Timer | None = None
+
+
+def _identidad_de(carpeta: str) -> tuple[int, int] | None:
+    """(Revisión 0.3.1) Qué carpeta es en el disco (dispositivo e inodo), no sólo cómo se llama: renombrarla y crear
+    otra con el mismo nombre la cambia."""
+    try:
+        st = os.stat(carpeta)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _cwd_es(pid: int, identidad: tuple[int, int]) -> bool:
+    """(Revisión 0.3.1) En Linux, que la carpeta actual del proceso sea ésa (`/proc/<pid>/cwd`). Donde no hay `/proc`,
+    vale la identidad de la carpeta (en Windows no se puede renombrar la carpeta actual de un proceso vivo)."""
+    ruta = f"/proc/{pid}/cwd"
+    if not sys.platform.startswith("linux") or not os.path.isdir("/proc/self"):
+        return True
+    try:
+        st = os.stat(ruta)
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) == identidad
 
 
 class Turno:
@@ -608,7 +635,10 @@ class Turno:
         antes, cambio = self._revisar_entre_pedidos(prep["carpeta"])
         # (0.3.1) El asistente que dejó listo el pedido anterior: este turno lo toma o lo deja ir (`tomar_listo`), sólo
         # sirve si es de esta conversación, con lo mismo para arrancar, y si la carpeta no cambió desde que arrancó.
-        listo = self.e.tomar_listo(self.sesion, self.e.clave_listo(prep), None if cambio else antes)
+        try:
+            listo = self.e.tomar_listo(self.sesion, prep, None if cambio else antes)
+        except Exception:  # dejarlo listo es una ayuda: nunca tumba el pedido
+            listo = None
         if antes is None:
             if listo is not None:
                 self.e.soltar(listo)
@@ -623,6 +653,7 @@ class Turno:
                 self.adelantado = True
                 error = None
             else:
+                self.adelantado = False  # (tras un «de cero», el segundo arranque ya no es el que estaba listo)
                 try:
                     proc = self.proc = lz.Proceso(prep["args"], cwd=prep["carpeta"], env=prep["env"])
                 except lz.ErrorLanzar as e:
@@ -1156,9 +1187,17 @@ class Espejo:
     #     · Codex no (su `exec` lee el pedido entero antes de empezar).
     def clave_listo(self, prep: dict) -> str:
         """Lo que tiene que ser idéntico para usar un asistente que ya arrancó: argumentos, carpeta, entorno (con su
-        llave, si la hay: sólo se guarda la huella) y el contenido de los archivos que lee al arrancar."""
+        llave, si la hay: sólo se guarda la huella), el programa (si se actualizó entre pedidos, es otro) y el
+        contenido de los archivos que lee al arrancar. (Revisión 0.3.1) `ensure_ascii`: un entorno con bytes que no
+        son UTF-8 (sustitutos en POSIX) no tumba el pedido."""
         h = hashlib.sha256()
-        h.update(json.dumps([prep["args"], prep["carpeta"], sorted(prep["env"].items())], ensure_ascii=False).encode())
+        h.update(json.dumps([prep["args"], prep["carpeta"], sorted(prep["env"].items())], ensure_ascii=True).encode())
+        try:
+            st = os.stat(os.path.realpath(prep["exe"]))
+            h.update(f"\0exe\0{os.path.realpath(prep['exe'])}\0{st.st_dev}\0{st.st_ino}\0{st.st_size}\0"
+                     f"{st.st_mtime_ns}".encode("utf-8", "surrogatepass"))
+        except (OSError, KeyError, TypeError, ValueError):
+            h.update(b"\0exe\0?")
         for k in ("mcp", "reglas", "permisos"):
             ruta = prep.get(k)
             h.update(b"\0" + k.encode() + b"\0")
@@ -1186,7 +1225,7 @@ class Espejo:
         siguiente["args"] = t._args(siguiente, previa["id"])
         carpeta = prep["carpeta"]
         # La misma revisión que antes de cualquier pedido: lo que haya cambiado va a cuarentena (y su nota sale en el
-        # siguiente); si cambió algo o no se pudo revisar, no se deja nada arrancado.
+        # siguiente pedido); si cambió algo o no se pudo revisar, no se deja nada arrancado.
         try:
             ahora, nota, problema = self.revisar_carpeta(carpeta, self.fotos.leer(carpeta), DESDE_EL_ULTIMO)
         except OSError:
@@ -1194,15 +1233,20 @@ class Espejo:
         if nota:
             with self.cerrojo:
                 self._notas_pendientes.append(nota)
-        if nota or problema or ahora is None:
+        if problema or ahora is None:
             return
-        self.fotos.guardar(carpeta, ahora)
+        self.fotos.guardar(carpeta, ahora)  # (revisión 0.3.1) también con nota: lo aislado ya no se vuelve a ver
+        if nota:
+            return
+        identidad = _identidad_de(carpeta)
+        if identidad is None:
+            return
         clave = self.clave_listo(siguiente)
         try:
             proc = lz.Proceso(siguiente["args"], cwd=carpeta, env=siguiente["env"])
         except (lz.ErrorLanzar, OSError):
             return
-        nuevo: Listo | None = Listo(t.sesion, clave, proc, carpeta, ahora)
+        nuevo: Listo | None = Listo(t.sesion, clave, proc, carpeta, ahora, identidad)
         reloj = threading.Timer(self.listo_dura, self._vencer_listo, args=(nuevo,))
         reloj.daemon = True
         nuevo.reloj = reloj
@@ -1210,7 +1254,8 @@ class Espejo:
         with self.cerrojo:
             if self._listo is not None:
                 cerrar.append(self._listo)
-            if self.parar.is_set():  # se cerró el chat mientras arrancaba: no se queda nada
+            # (Revisión 0.3.1) Se cerró el chat, o DeBiens olvidó o detuvo este turno, mientras arrancaba: no se queda.
+            if self.parar.is_set() or t.cerrado or t.detenido:
                 self._listo = None
                 cerrar.append(nuevo)
                 nuevo = None
@@ -1221,44 +1266,63 @@ class Espejo:
         if nuevo is not None:
             reloj.start()
 
-    def tomar_listo(self, sesion: str, clave: str, foto: cuarentena.Foto | None) -> lz.Proceso | None:
+    def tomar_listo(self, sesion: str, prep: dict, foto: cuarentena.Foto | None) -> lz.Proceso | None:
         """El turno que va a arrancar un asistente toma el que estaba listo (y nadie más lo puede tomar). Se usa sólo si
-        es de esta conversación, con la misma clave, sigue vivo y a tiempo, y la carpeta está igual que cuando arrancó
-        (`foto`: la de la revisión de este pedido; None si encontró algo o no se pudo); si no, se cierra."""
+        es de esta conversación, con la misma clave, sigue vivo y a tiempo, la carpeta es LA MISMA (su identidad en el
+        disco, y en Linux la carpeta actual del proceso) y está igual que cuando arrancó (`foto`: la de la revisión de
+        este pedido; None si encontró algo o no se pudo). Si no, se cierra (sin esperar: en otro hilo)."""
         with self.cerrojo:
             l, self._listo = self._listo, None
         if l is None:
             return None
         if l.reloj is not None:
             l.reloj.cancel()
-        sirve = (l.sesion == sesion and l.clave == clave and foto is not None
-                 and l.foto.entradas == foto.entradas and l.foto.remotos == foto.remotos
-                 and time.monotonic() - l.nacio < self.listo_dura and l.proc.vivo())
+        try:
+            identidad = _identidad_de(prep["carpeta"])
+            sirve = (l.sesion == sesion and foto is not None and identidad is not None and identidad == l.identidad
+                     and _misma_carpeta(l.carpeta, prep["carpeta"])
+                     and l.foto.entradas == foto.entradas and l.foto.remotos == foto.remotos
+                     and time.monotonic() - l.nacio < self.listo_dura
+                     and abs(time.time() - l.nacio_reloj) < self.listo_dura  # una laptop dormida no lo alarga
+                     and l.proc.vivo() and _cwd_es(l.proc.pid, identidad)
+                     and l.clave == self.clave_listo(prep))
+        except Exception:  # dejarlo listo es una ayuda: si algo falla al comprobar, se arranca otro
+            sirve = False
         if not sirve:
-            self.soltar(l)
+            self.soltar_en_otro_hilo(l)
             return None
         return l.proc
 
     def soltar(self, x: "Listo | lz.Proceso") -> None:
-        """Cierra un asistente que se dejó listo (y todo su grupo), sin esperar más de unos segundos."""
+        """Cierra un asistente que se dejó listo (y todo su grupo). (Revisión 0.3.1) Primero le cierra la entrada: sin
+        ningún pedido, Claude Code sale solo y cierra su MCP (que pudo estar renovando el vínculo: matarlo a la mitad
+        podría dejar un token de renovación ya usado); si a los 2 s sigue, se mata el grupo entero."""
         proc = x.proc if isinstance(x, Listo) else x
         if isinstance(x, Listo) and x.reloj is not None:
             x.reloj.cancel()
         try:
-            if proc.vivo():
+            proc.cerrar_entrada()
+            if proc.esperar(2) is None:
                 proc.matar()
-            proc.esperar(5)
+                proc.esperar(5)
         finally:
             proc.cerrar()
 
-    def soltar_listo(self, sesion: str | None = None) -> None:
-        """Cierra el que esté listo (o sólo si es de `sesion`)."""
+    def soltar_en_otro_hilo(self, x: "Listo | lz.Proceso") -> None:
+        """Lo mismo, sin hacer esperar a quien lo pide (un pedido que va a arrancar, la espera larga)."""
+        threading.Thread(target=self.soltar, args=(x,), name="soltar-listo", daemon=True).start()
+
+    def soltar_listo(self, sesion: str | None = None, *, esperar: bool = True) -> None:
+        """Cierra el que esté listo (o sólo si es de `sesion`). `esperar=False`: en otro hilo."""
         with self.cerrojo:
             l = self._listo
             if l is None or (sesion is not None and l.sesion != sesion):
                 return
             self._listo = None
-        self.soltar(l)
+        if esperar:
+            self.soltar(l)
+        else:
+            self.soltar_en_otro_hilo(l)
 
     def _vencer_listo(self, l: Listo) -> None:
         with self.cerrojo:
@@ -1350,7 +1414,9 @@ class Espejo:
             cambio = encendidos != self.comandos_plataforma
             self.comandos_plataforma = encendidos
         if cambio:
-            self.soltar_listo()  # (0.3.1) arrancó con lo de antes: el siguiente pedido arranca otro, con lo de ahora
+            # (0.3.1) Arrancó con lo de antes: el siguiente pedido arranca otro, con lo de ahora. En otro hilo: esta
+            # respuesta puede traer un Detener o una decisión que no deben esperar.
+            self.soltar_listo(esperar=False)
             self.avisar(PLATAFORMA_ENCENDIO if encendidos else PLATAFORMA_APAGO)
 
     def _conectado(self) -> None:
@@ -1476,7 +1542,7 @@ class Espejo:
                 t.terminado = True
             self.turnos.pop(t.id, None)
         t.olvidar()
-        self.soltar_listo(t.sesion)  # (0.3.1) DeBiens ya no quiere esa conversación aquí
+        self.soltar_listo(t.sesion, esperar=False)  # (0.3.1) DeBiens ya no quiere esa conversación aquí
 
     def turno_terminado(self, t: Turno) -> None:
         with self.cerrojo:
@@ -1610,6 +1676,7 @@ class Espejo:
                     self.cola.remove(t)
                     t.terminado = True
             t.olvidar()
+            self.soltar_listo(t.sesion, esperar=False)  # (0.3.1) como al olvidarlo
             return
         if 400 <= estado < 500 and estado != 429:
             # DeBiens rechazó el lote: reintentarlo igual no lo arregla. Se descarta y se sigue con lo demás.

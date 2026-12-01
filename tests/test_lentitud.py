@@ -165,6 +165,88 @@ class Adelantar(ConEspejo):
         notas = [e["texto"] for e in self.db.eventos_de(t2) if e["tipo"] == "nota"]
         self.assertTrue(any("empieza sin recordar" in n for n in notas))
         self.assertFalse(self.db.eventos_de(t2)[0]["sigue"])
+        tiempos = [x for x in self.lineas if "Tiempos:" in x]
+        self.assertIn("hubo que arrancarlo", tiempos[-1])  # el segundo arranque ya no es el listo
+
+    def test_otra_carpeta_con_el_mismo_nombre_no_se_usa(self):
+        """(Revisión 0.3.1, B1) Se renombra la carpeta y se crea otra con el mismo nombre (sin nada vigilado: las
+        fotos de las dos salen iguales). El listo trabajaría en la vieja y la cuarentena revisaría la nueva: no se usa."""
+        self.arrancar_listo()
+        t1, sesion = self.db.dar_turno("hola uno")
+        self.db.fin_de(t1)
+        pid = self.listo(2)
+        vieja = self.trabajo.parent / "trabajo-viejo"
+        self.trabajo.rename(vieja)
+        self.trabajo.mkdir()
+        t2, _ = self.db.dar_turno("planta", sesion=sesion)
+        self.db.fin_de(t2)
+        self.assertNotEqual(self.pid_de_la_entrada("planta"), pid)
+        esperar(lambda: not vivo(pid))
+        self.assertFalse((vieja / "CLAUDE.md").exists())  # nada se escribió en la vieja
+        self.assertTrue((self.trabajo / cuarentena.CARPETA).is_dir())  # y lo de la nueva fue a cuarentena
+
+    def test_un_entorno_con_bytes_raros_no_tumba_el_pedido(self):
+        """(Revisión 0.3.1, B2) Una variable con bytes que no son UTF-8 (sustitutos en POSIX)."""
+        with mock.patch.dict(os.environ, {"VARIABLE_RARA": "a\udcffb"}):
+            self.arrancar_listo()
+            t1, sesion = self.db.dar_turno("hola uno")
+            self.assertEqual(self.db.fin_de(t1)["estado"], "terminado")
+            pid = self.listo(2)
+            t2, _ = self.db.dar_turno("hola dos", sesion=sesion)
+            self.assertEqual(self.db.fin_de(t2)["estado"], "terminado")
+            self.assertEqual(self.pid_de_la_entrada("hola dos"), pid)
+
+    def test_olvidado_mientras_se_deja_listo_no_queda(self):
+        """(Revisión 0.3.1, B3) DeBiens olvida (o detiene) el turno justo mientras se revisa la carpeta para dejarlo
+        listo: no se queda ninguno."""
+        from puente_obed import espejo
+
+        dejar, revisar, estado = espejo.Espejo.dejar_listo, espejo.Espejo.revisar_carpeta, {}
+
+        def dejar_(e, t, prep):
+            estado["t"] = t
+            try:
+                return dejar(e, t, prep)
+            finally:
+                estado.pop("t", None)
+
+        def revisar_(e, *a, **k):
+            r = revisar(e, *a, **k)
+            if "t" in estado:
+                estado["t"].cerrado = True
+            return r
+
+        with mock.patch.object(espejo.Espejo, "dejar_listo", dejar_), \
+                mock.patch.object(espejo.Espejo, "revisar_carpeta", revisar_):
+            self.arrancar_listo()
+            t1, _ = self.db.dar_turno("hola uno")
+            self.db.fin_de(t1)
+            time.sleep(0.8)
+        self.assertIsNone(self.e._listo)
+        for r in self.arranques()[1:]:
+            esperar(lambda r=r: not vivo(r["pid"]))
+
+    def test_se_cierra_sin_matarlo_si_sale_solo(self):
+        """(Revisión 0.3.1, B4) Al soltarlo, primero se le cierra la entrada: sale solo (su MCP pudo estar renovando el
+        vínculo); no se mata a la mitad."""
+        self.arrancar_listo()
+        t1, _ = self.db.dar_turno("hola uno")
+        self.db.fin_de(t1)
+        self.listo(2)
+        proc = esperar(lambda: self.e._listo).proc
+        self.e.soltar_listo()
+        self.assertIsNotNone(proc.p.returncode)
+        self.assertGreaterEqual(proc.p.returncode, 0)  # salió solo; un SIGKILL daría -9
+
+    def test_una_laptop_dormida_no_lo_alarga(self):
+        self.arrancar_listo()
+        t1, sesion = self.db.dar_turno("hola uno")
+        self.db.fin_de(t1)
+        pid = self.listo(2)
+        esperar(lambda: self.e._listo).nacio_reloj -= 700  # el reloj de pared avanzó más de 10 minutos
+        t2, _ = self.db.dar_turno("hola dos", sesion=sesion)
+        self.db.fin_de(t2)
+        self.assertNotEqual(self.pid_de_la_entrada("hola dos"), pid)
 
     def test_apagado_no_deja_nada(self):
         self.arrancar(adelantar=False)
@@ -333,6 +415,14 @@ class LoteDelMcp(ConDeBiens):
         r1 = s.atender({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn("suspendida", r1["result"]["instructions"])
         self.assertEqual(len(self.db.cabeceras_mcp), 1)
+
+    def test_un_lote_solo_lleva_lo_que_lee(self):
+        s = self.servidor()
+        with self.assertRaises(ValueError):
+            s.remoto.llamar_lote([("initialize", {}), ("tools/call", {"name": "x", "arguments": {}})])
+        with self.assertRaises(ValueError):
+            s.remoto.llamar_lote([])
+        self.assertEqual(len(self.db.cabeceras_mcp), 0)
 
     def test_por_stdio_ningun_token(self):
         s = self.servidor()

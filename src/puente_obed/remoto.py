@@ -13,6 +13,8 @@ from puente_obed import red
 from puente_obed.oauth import Sesion
 
 VERSION_PROTOCOLO = "2025-06-18"
+# (0.3.1) Lo único que va en un lote: lo que sólo lee (un lote no se reintenta a medias, y una escritura nunca se repite).
+SOLO_LEEN = ("initialize", "tools/list")
 
 
 class ErrorRemoto(RuntimeError):
@@ -94,6 +96,8 @@ class Remoto:
         vuelta y una sola comprobación del vínculo. Cada lugar trae su resultado o su `ErrorRemoto`, en el mismo orden.
         Si lo que contesta DeBiens no es un lote que se entienda (un servidor que no acepta lotes), `ErrorRemoto`: quien
         llama vuelve a pedir una por una. Sólo para lo que LEE (un lote no se reintenta a medias)."""
+        if not pedidos or any(m not in SOLO_LEEN for m, _ in pedidos):
+            raise ValueError("un lote sólo lleva lo que lee")  # (revisión 0.3.1) se impone, no sólo se dice
         ids = [next(self._ids) for _ in pedidos]
         cuerpo = [{"jsonrpc": "2.0", "id": i, "method": m, "params": p or {}} for i, (m, p) in zip(ids, pedidos)]
         d = self._enviar(cuerpo)
