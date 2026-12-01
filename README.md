@@ -354,6 +354,35 @@ vez de tu carpeta personal) y si es la recomendada; la elige siempre tu computad
 Con un DeBiens que todavía no manda opciones, el puente usa la ★ (Claude Code: «Preguntar cada vez»; Codex: «sólo
 lee»).
 
+## Más rápido (0.3.1)
+
+Medido el 1-dic con el chat de verdad: de que mandas un pedido a que tu asistente empieza a trabajar pasaban de 4 a 7
+segundos, casi todo en **arrancar a tu asistente en cada pedido** (Claude Code arranca, sale a la red de Anthropic y
+conecta su MCP con DeBiens). La 0.3.1 lo recorta así:
+
+- **Tu asistente queda listo para el siguiente pedido** (★ encendido). Al terminar un pedido de Claude Code, el puente
+  arranca el del siguiente pedido de **esa** conversación, con lo mismo (modelo, esfuerzo, modo de permisos, comandos,
+  carpeta y la conversación a seguir), y lo deja esperando **sin mandarle nada**: sin un pedido no hace nada. Cuando
+  llega tu siguiente pedido, empieza al instante. Sigue siendo un asistente por pedido, revisado antes y después; sólo
+  cambia cuándo arranca. **Sólo se usa** si el pedido es de la misma conversación, con exactamente lo mismo para
+  arrancar, y si la carpeta está igual que cuando arrancó y la revisión de antes del pedido no encontró nada; si no, se
+  cierra y se arranca otro, como siempre. Espera **10 minutos como mucho**, uno a la vez, y se cierra al salir del chat,
+  si DeBiens apaga los comandos o si otra conversación usa la computadora. Mientras espera ocupa memoria (unos 250 MB
+  con Claude Code): en una computadora con poca, `obed-puente adelantar no` lo apaga. Codex no (`codex exec` lee el
+  pedido entero antes de empezar).
+- **DeBiens conecta en una sola ida y vuelta.** El MCP local pide a DeBiens el saludo y la lista de herramientas en un
+  solo lote (antes, dos peticiones seguidas en cada arranque). Si DeBiens no acepta el lote, pide una por una, como
+  antes.
+- **La línea de tiempos.** Al terminar cada pedido, la terminal (o `espejo.log`, en segundo plano) dice cuánto tardó
+  tu asistente en empezar y cuánto trabajó él. Sin nada de lo que dijiste ni de lo que contestó.
+- **Las reglas de Obed ya no se van a cuarentena en cada pedido.** Cuando algo tocaba `CLAUDE.md` (o `AGENTS.md`,
+  `GEMINI.md`), el puente lo movía a cuarentena y volvía a poner sus reglas; desde ese momento, **cada** pedido
+  siguiente las volvía a mover, con dos avisos falsos («Desde el último pedido…» y «Tu asistente creó…»). Ahora las
+  reglas que puso el puente, byte por byte, quedan como buenas; cualquier otro contenido se sigue revisando.
+
+Lo que no depende del puente: lo que tarda el modelo en contestar, y que Claude Code, con muchas herramientas de
+DeBiens, las busca cuando las necesita (una ronda más del modelo en un pedido que usa DeBiens).
+
 ## Los comandos
 
 | Comando | Qué hace |
@@ -366,6 +395,7 @@ lee»).
 | `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. |
 | `obed-puente espejo` | Abre el chat de Obed en DeBiens con tu asistente de aquí (Ctrl+C lo cierra). `--sin-comandos`: tu asistente no corre comandos ni abre páginas. `--parar`: cierra el que esté abierto (también el de segundo plano). |
 | `obed-puente comandos si\|no` | Si el chat de Obed deja correr comandos y abrir páginas aquí (por omisión, no). Sin valor, dice cómo están. |
+| `obed-puente adelantar si\|no` | (0.3.1) Si el chat deja listo a tu asistente para el siguiente pedido de la conversación (★ sí: empieza unos segundos antes; ocupa unos 250 MB mientras espera, hasta 10 minutos). Sin valor, dice cómo está. |
 | `obed-puente llave anthropic\|openai` | Guarda tu llave de API (para «con tu llave») en el llavero; `--quitar` la borra. Nunca se imprime ni va a DeBiens. |
 | `obed-puente mcp` | El servidor MCP local. Lo arranca tu asistente; tú no lo corres. |
 

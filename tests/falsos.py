@@ -35,6 +35,10 @@ class DeBiensFalso:
         self.renovaciones_hechas = 0
         self.llamadas_mcp: list[dict] = []
         self.cabeceras_mcp: list[dict] = []
+        self.peticiones_mcp = 0          # (0.3.1) peticiones HTTP a /api/mcp (un lote cuenta una)
+        self.mcp_sin_lotes = False       # un DeBiens que no acepta lotes (400)
+        self.lista_falla = False         # tools/list contesta con un error
+        self.herramientas_extra: list[dict] = []
         # Lo que se puede torcer en una prueba:
         self.estado_malo = False
         self.iss_malo = False
@@ -290,18 +294,31 @@ class _Manejador(BaseHTTPRequestHandler):
                 return self._json(403, {"jsonrpc": "2.0", "id": None,
                                         "error": {"code": -32001, "message": "Esta llave está suspendida (prueba)."}})
             m = json.loads(self._cuerpo())
-            app.llamadas_mcp.append(m)
-            if m["method"] == "initialize":
-                res = {"protocolVersion": "2025-06-18", "instructions": "Hola desde DeBiens falso."}
-            elif m["method"] == "tools/list":
-                res = {"tools": [{"name": "listar_propiedades", "inputSchema": {"type": "object"}},
-                                 {"name": "carpeta_leer", "inputSchema": {"type": "object"}}]}
-            elif m["method"] == "tools/call":
-                res = {"content": [{"type": "text", "text": "eco " + m["params"]["name"]}]}
-            else:
-                return self._json(200, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}})
-            return self._json(200, {"jsonrpc": "2.0", "id": m["id"], "result": res})
+            app.peticiones_mcp += 1
+            if isinstance(m, list):  # un lote, como el de verdad (hasta 20, en serie)
+                if app.mcp_sin_lotes:
+                    return self._json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "no"}})
+                return self._json(200, [r for r in map(self._mcp_uno, m) if r is not None])
+            return self._json(200, self._mcp_uno(m))
         self._json(404, {"error": "no"})
+
+    def _mcp_uno(self, m: dict) -> dict | None:
+        app = self.app
+        app.llamadas_mcp.append(m)
+        if m.get("id") is None:
+            return None  # una notificación no se contesta
+        if m["method"] == "initialize":
+            res = {"protocolVersion": "2025-06-18", "instructions": "Hola desde DeBiens falso."}
+        elif m["method"] == "tools/list":
+            if app.lista_falla:
+                return {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32603, "message": "la lista falló"}}
+            res = {"tools": [{"name": "listar_propiedades", "inputSchema": {"type": "object"}},
+                             {"name": "carpeta_leer", "inputSchema": {"type": "object"}}] + app.herramientas_extra}
+        elif m["method"] == "tools/call":
+            res = {"content": [{"type": "text", "text": "eco " + m["params"]["name"]}]}
+        else:
+            return {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}
+        return {"jsonrpc": "2.0", "id": m["id"], "result": res}
 
     # ── El espejo: pedidos (espera larga), eventos y permisos. Valida campos y topes como el de verdad. ──
     def _espejo(self, p: str) -> None:

@@ -316,10 +316,42 @@ def cmd_espejo(*, sin_comandos: bool = False, fondo: bool = False, parar: bool =
         return 0
     cfg = cfgmod.leer_config()
     comandos = comandos_encendidos(cfg) and not sin_comandos
+    adelantar = adelantar_encendido(cfg)
     if fondo:
         return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), avisar=espejo.avisar_en_bitacora(),
-                                    comandos=comandos, max_inactivo=espejo.INACTIVO_FONDO)
-    return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), comandos=comandos)
+                                    comandos=comandos, max_inactivo=espejo.INACTIVO_FONDO, adelantar=adelantar)
+    return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), comandos=comandos, adelantar=adelantar)
+
+
+def adelantar_encendido(cfg: cfgmod.Config) -> bool:
+    """(0.3.1) ★ Por omisión, al terminar un pedido el chat deja arrancado a tu asistente para el siguiente de esa
+    conversación (hasta 10 minutos): el siguiente empieza unos segundos antes. Ocupa memoria mientras espera (unos 250
+    MB con Claude Code); «obed-puente adelantar no» lo apaga en esta computadora."""
+    return cfg.extra.get("adelantar") is not False
+
+
+def cmd_adelantar(valor: str | None) -> int:
+    """`obed-puente adelantar [si|no]`: ver o cambiar si el chat deja listo a tu asistente para el siguiente pedido."""
+    cfg = cfgmod.leer_config()
+    if valor is None:
+        print("Dejar listo a tu asistente para el siguiente pedido: " + (
+            "encendido (lo recomendado: el siguiente pedido de la misma conversación empieza unos segundos antes; "
+            "mientras espera ocupa unos 250 MB, hasta 10 minutos). «obed-puente adelantar no» lo apaga."
+            if adelantar_encendido(cfg) else
+            "apagado (cada pedido arranca a tu asistente desde cero). «obed-puente adelantar si» lo enciende."))
+        return 0
+    if valor not in ("si", "sí", "no"):
+        print("Escribe «obed-puente adelantar si» o «obed-puente adelantar no».")
+        return 2
+    cfg.extra["adelantar"] = valor != "no"
+    cfgmod.guardar_config(cfg)
+    print("Listo: " + ("al terminar un pedido, tu asistente queda listo para el siguiente de esa conversación."
+                       if cfg.extra["adelantar"] else "cada pedido arrancará a tu asistente desde cero."))
+    from puente_obed import espejo
+
+    if espejo.chat_abierto():
+        print("El chat que está abierto lo toma al volver a abrirse: «obed-puente espejo --parar» y ábrelo otra vez.")
+    return 0
 
 
 def comandos_encendidos(cfg: cfgmod.Config) -> bool:

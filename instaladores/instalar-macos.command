@@ -6,7 +6,7 @@
 set -u
 
 # La VERSIÓN publicada que se instala (una etiqueta del repositorio; nunca lo último de una rama).
-VERSION="0.3.0"
+VERSION="0.3.1"
 URL="https://github.com/debiens/puente-obed/archive/refs/tags/v${VERSION}.zip"
 # Para fijar un commit exacto (una etiqueta se puede mover): su número completo de 40 caracteres. Vacío = la etiqueta.
 COMMIT=""

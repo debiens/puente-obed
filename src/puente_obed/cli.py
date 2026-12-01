@@ -61,6 +61,10 @@ def main(argv: list[str] | None = None) -> int:
     es.add_argument("--parar", action="store_true", help="Cierra el chat de Obed que esté abierto en esta computadora.")
     co = sub.add_parser("comandos", help="Ve o cambia si el chat de Obed deja correr comandos aquí (por omisión, no).")
     co.add_argument("valor", nargs="?", choices=["si", "sí", "no"], help="si: piden permiso en DeBiens (salvo los que Claude Code da por seguros); no: ninguno.")
+    ad = sub.add_parser("adelantar", help="Ve o cambia si el chat deja listo a tu asistente para el siguiente pedido "
+                                          "(por omisión, sí: empieza unos segundos antes).")
+    ad.add_argument("valor", nargs="?", choices=["si", "sí", "no"], help="si: queda listo hasta 10 minutos (ocupa "
+                    "unos 250 MB mientras espera); no: cada pedido lo arranca desde cero.")
     ll = sub.add_parser("llave", help="Guarda (o quita) tu llave de API para el chat de Obed «con tu llave».")
     ll.add_argument("proveedor", choices=["anthropic", "openai"], help="De quién es la llave.")
     ll.add_argument("--quitar", action="store_true", help="La quita de esta computadora.")
@@ -101,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
             return acciones.cmd_espejo(sin_comandos=args.sin_comandos, fondo=args.fondo, parar=args.parar)
         if args.comando == "comandos":
             return acciones.cmd_comandos(args.valor)
+        if args.comando == "adelantar":
+            return acciones.cmd_adelantar(args.valor)
         if args.comando == "llave":
             return acciones.cmd_llave(args.proveedor, quitar=args.quitar)
         if args.comando == "actualizar":

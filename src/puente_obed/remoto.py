@@ -36,6 +36,19 @@ def _cuerpo_jsonrpc(r: red.Respuesta) -> object:
     return r.json()
 
 
+def _resultado(d: object) -> dict:
+    """El `result` de UNA respuesta JSON-RPC, o `ErrorRemoto` con el texto de DeBiens."""
+    if not isinstance(d, dict):
+        raise ErrorRemoto("DeBiens contestó algo que no se entiende.")
+    if isinstance(d.get("error"), dict):
+        e = d["error"]
+        raise ErrorRemoto(str(e.get("message") or "Error de DeBiens.")[:500], e.get("code"))
+    res = d.get("result")
+    if not isinstance(res, dict):
+        raise ErrorRemoto("DeBiens contestó sin resultado.")
+    return res
+
+
 class Remoto:
     def __init__(self, sesion: Sesion) -> None:
         self.sesion = sesion
@@ -52,8 +65,9 @@ class Remoto:
             "MCP-Protocol-Version": VERSION_PROTOCOLO,
         })
 
-    def llamar(self, metodo: str, params: dict | None = None) -> dict:
-        cuerpo = {"jsonrpc": "2.0", "id": next(self._ids), "method": metodo, "params": params or {}}
+    def _enviar(self, cuerpo: object) -> object:
+        """Manda un JSON-RPC (uno o un lote) con el token; un 401 renueva UNA vez y reintenta. Devuelve el cuerpo ya
+        leído; un estado que no es 200 se vuelve `ErrorRemoto` con el texto de DeBiens."""
         token = self.sesion.acceso()
         r = self._post(token, cuerpo)
         if r.estado == 401:
@@ -69,15 +83,30 @@ class Remoto:
             if r.estado == 403:
                 raise ErrorRemoto(msg or "DeBiens tiene suspendida esta conexión.", 403)
             raise ErrorRemoto(msg or f"DeBiens contestó {r.estado}.", r.estado)
-        if not isinstance(d, dict):
-            raise ErrorRemoto("DeBiens contestó algo que no se entiende.")
-        if isinstance(d.get("error"), dict):
-            e = d["error"]
-            raise ErrorRemoto(str(e.get("message") or "Error de DeBiens.")[:500], e.get("code"))
-        res = d.get("result")
-        if not isinstance(res, dict):
-            raise ErrorRemoto("DeBiens contestó sin resultado.")
-        return res
+        return d
+
+    def llamar(self, metodo: str, params: dict | None = None) -> dict:
+        cuerpo = {"jsonrpc": "2.0", "id": next(self._ids), "method": metodo, "params": params or {}}
+        return _resultado(self._enviar(cuerpo))
+
+    def llamar_lote(self, pedidos: list[tuple[str, dict | None]]) -> list[dict | ErrorRemoto]:
+        """(0.3.1) Varias llamadas en UNA petición (el lote de JSON-RPC que DeBiens acepta, hasta 20): una sola ida y
+        vuelta y una sola comprobación del vínculo. Cada lugar trae su resultado o su `ErrorRemoto`, en el mismo orden.
+        Si lo que contesta DeBiens no es un lote que se entienda (un servidor que no acepta lotes), `ErrorRemoto`: quien
+        llama vuelve a pedir una por una. Sólo para lo que LEE (un lote no se reintenta a medias)."""
+        ids = [next(self._ids) for _ in pedidos]
+        cuerpo = [{"jsonrpc": "2.0", "id": i, "method": m, "params": p or {}} for i, (m, p) in zip(ids, pedidos)]
+        d = self._enviar(cuerpo)
+        if not isinstance(d, list):
+            raise ErrorRemoto("DeBiens no contestó el lote.")
+        por_id = {x.get("id"): x for x in d if isinstance(x, dict)}
+        out: list[dict | ErrorRemoto] = []
+        for i in ids:
+            try:
+                out.append(_resultado(por_id.get(i)))
+            except ErrorRemoto as e:
+                out.append(e)
+        return out
 
     def info_vinculo(self) -> dict | None:
         """`GET /api/obed/vinculo`: de quién es el vínculo, su permiso y cuándo vence. None si el servidor no lo tiene."""

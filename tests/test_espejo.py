@@ -87,7 +87,10 @@ class ConEspejo(unittest.TestCase):
     def arrancar(self, **k) -> espejo.Espejo:
         opciones = dict(avisar=self.lineas.append, comando=[sys.executable, "-m", "puente_obed"],
                         intervalo_lote=0.05, gracia_detener=0.5, espera_apagado=0.2, espera_rechazo=0.2,
-                        tiempo_pedidos=10, cache_llaves=0)
+                        tiempo_pedidos=10, cache_llaves=0,
+                        # (0.3.1) Sin dejar listo al asistente del siguiente pedido: estas pruebas cuentan arranques;
+                        # lo de dejarlo listo se prueba aparte (`tests/test_lentitud.py`).
+                        adelantar=False)
         opciones.update(k)
         self.e = espejo.Espejo(self.cfg, self.alm, **opciones)
         self.hilo = threading.Thread(target=lambda: self.codigo.append(self.e.correr()), daemon=True)
@@ -246,7 +249,7 @@ class DePuntaAPunta(ConEspejo):
         # Al salir: la última llamada dice `saliendo`.
         self.assertEqual(self.parar(), 0)
         self.assertTrue(self.db.cuerpos_pedidos[-1]["saliendo"])
-        self.assertEqual(self.db.cuerpos_pedidos[0]["version"], "0.3.0")
+        self.assertEqual(self.db.cuerpos_pedidos[0]["version"], "0.3.1")
         self.assertEqual(self.db.cuerpos_pedidos[0]["asistentes"], ["claude", "codex"])
         self.assertTrue(self.db.cuerpos_pedidos[0]["carpeta"])
 

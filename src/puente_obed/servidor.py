@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from typing import BinaryIO, Callable
 
 from puente_obed import VERSION
@@ -22,6 +23,9 @@ from puente_obed.remoto import ErrorRemoto, Remoto
 
 VERSIONES = ["2025-06-18", "2025-03-26", "2024-11-05"]
 TOPE_RENGLON = 80_000_000  # un archivo de 50 MB en base64 cabe
+# (0.3.1) La lista de herramientas que llegó junto con `initialize` (en el mismo lote) sirve para el `tools/list` que el
+# asistente pide en seguida, una sola vez y sólo si no pasaron más de estos segundos.
+LISTA_PREVIA_VALE = 60.0
 
 SIN_VINCULO = ("Esta computadora todavía no está conectada con DeBiens. Pídele a la persona que pulse «Conectar esta "
                "computadora» en DeBiens (Configuración › Conexiones) o que corra «obed-puente conectar». Mientras, sólo "
@@ -39,6 +43,8 @@ class ServidorLocal:
         self.herramientas = herramientas
         self.nota_carpeta = nota_carpeta
         self.aviso = aviso
+        # (0.3.1) (cuándo llegó, las herramientas de DeBiens) del lote de `initialize`; la toma el primer `tools/list`.
+        self._lista_previa: tuple[float, list] | None = None
 
     # · el bucle ·
     def correr(self, entrada: BinaryIO, salida: BinaryIO) -> None:
@@ -111,9 +117,7 @@ class ServidorLocal:
         instrucciones = ""
         if self.remoto is not None:
             try:
-                r = self.remoto.llamar("initialize", {
-                    "protocolVersion": VERSIONES[0], "capabilities": {},
-                    "clientInfo": {"name": "puente-obed", "version": VERSION}})
+                r = self._iniciar_remoto()
                 instrucciones = str(r.get("instructions") or "")[:8000]
             except SinVinculo:
                 instrucciones = SIN_VINCULO
@@ -132,12 +136,37 @@ class ServidorLocal:
             "instructions": instrucciones,
         }
 
+    def _iniciar_remoto(self) -> dict:
+        """(0.3.1) `initialize` y `tools/list` de DeBiens en UN lote: el asistente pide la lista en cuanto termina el
+        saludo, y así no hace falta otra ida y vuelta (ni otra comprobación del vínculo) en cada arranque. Si DeBiens no
+        contesta el lote como se espera, el saludo va solo, como antes, y la lista se pide cuando la pidan."""
+        saludo = {"protocolVersion": VERSIONES[0], "capabilities": {},
+                  "clientInfo": {"name": "puente-obed", "version": VERSION}}
+        try:
+            r_ini, r_lista = self.remoto.llamar_lote([("initialize", saludo), ("tools/list", {})])
+        except ErrorRemoto as e:
+            if e.codigo in (401, 403):  # el vínculo o la conexión: pedirlo solo no lo arregla
+                raise
+            return self.remoto.llamar("initialize", saludo)
+        if isinstance(r_lista, dict) and isinstance(r_lista.get("tools"), list):
+            self._lista_previa = (time.monotonic(), r_lista["tools"])
+        if isinstance(r_ini, ErrorRemoto):
+            raise r_ini
+        return r_ini
+
+    def _tomar_lista_previa(self) -> list | None:
+        previa, self._lista_previa = self._lista_previa, None
+        if previa is None or time.monotonic() - previa[0] > LISTA_PREVIA_VALE:
+            return None
+        return previa[1]
+
     def _lista(self) -> list:
         locales = list(hmod.DEFINICIONES)
         if self.remoto is None:
             return locales
         try:
-            remotas = self.remoto.llamar("tools/list", {}).get("tools") or []
+            previa = self._tomar_lista_previa()
+            remotas = previa if previa is not None else (self.remoto.llamar("tools/list", {}).get("tools") or [])
         except (SinVinculo, SinLlavero, CandadoOcupado) as e:
             if not isinstance(e, SinVinculo):
                 self.aviso(_texto_sin_vinculo(e))

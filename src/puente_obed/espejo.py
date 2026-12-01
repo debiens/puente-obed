@@ -21,10 +21,12 @@ permiso espera en el suyo.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import os
 import signal
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -61,6 +63,7 @@ TOPE_PEDIDO = 8_000
 TOPE_DETALLE_PERMISO = 20_000
 CACHE_CODEX = 10.0     # segundos que vale lo revisado de la configuración de Codex para lo que se dice en cada espera
 MAX_PENDIENTES = 2_000  # eventos sin poder entregar: más que esto, se detiene al asistente (no crece sin fin)
+LISTO_DURA = 600.0     # (0.3.1) cuánto espera, como mucho, un asistente que se dejó listo para el siguiente pedido
 
 ELIGE_CARPETA = "Elige la carpeta de trabajo: obed-puente carpeta"
 VUELVE_A_CONECTAR = ("DeBiens ya no reconoce esta computadora: vuelve a conectar esta computadora (botón «Conectar "
@@ -262,8 +265,32 @@ class FotosGuardadas:
                 pass
 
 
+def _son_las_reglas(carpeta: str, ruta: str, foto: cuarentena.Foto) -> bool:
+    """(0.3.1) ¿`ruta` es un archivo de reglas de la raíz (CLAUDE.md, AGENTS.md, GEMINI.md) que tiene, byte por byte,
+    lo que escribe `asistentes.poner_reglas` en un archivo que no existía (el bloque de Obed y un salto)? Es lo único
+    que se acepta en la línea base después de moverlo: cualquier otra cosa (otro contenido, un enlace) se vuelve a
+    revisar."""
+    if ruta not in asistentes.ARCHIVOS_DE_REGLAS:
+        return False
+    v = foto.entradas.get(ruta)
+    if not v or v[0] != stat.S_IFREG or v[5] is None:
+        return False
+    esperado = hashlib.sha256((asistentes.reglas(str(Path(carpeta))) + "\n").encode("utf-8")).hexdigest()
+    return v[5] == esperado
+
+
 def _misma_carpeta(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def tiempos_en_texto(arranque: float, asistente: object, adelantado: bool) -> str:
+    """(0.3.1) La línea de tiempos de un turno, para la terminal y la bitácora: cuánto tardó el asistente en empezar
+    desde que llegó el pedido (arrancarlo, conectarle DeBiens) y cuánto trabajó él (lo que dice su propio `result`)."""
+    texto = f"Tiempos: tu asistente empezó a los {arranque:.1f} s de llegar el pedido"
+    texto += " (ya estaba listo)" if adelantado else " (hubo que arrancarlo)"
+    if isinstance(asistente, (int, float)) and not isinstance(asistente, bool) and asistente > 0:
+        texto += f" y trabajó {asistente:.1f} s"
+    return texto + "."
 
 
 def vista(texto: str, oc: Callable[[str], str], n: int = 60) -> str:
@@ -290,6 +317,20 @@ class Permiso:
 
 
 # ── Un turno ─────────────────────────────────────────────────────────────────
+
+class Listo:
+    """(0.3.1) Un Claude Code YA ARRANCADO para el siguiente pedido de una conversación, que todavía no recibió nada:
+    con sus argumentos y su entorno (`clave`), la carpeta y la foto de la carpeta de cuando arrancó."""
+
+    def __init__(self, sesion: str, clave: str, proc: lz.Proceso, carpeta: str, foto: cuarentena.Foto) -> None:
+        self.sesion = sesion
+        self.clave = clave
+        self.proc = proc
+        self.carpeta = carpeta
+        self.foto = foto
+        self.nacio = time.monotonic()
+        self.reloj: threading.Timer | None = None
+
 
 class Turno:
     def __init__(self, espejo: "Espejo", ident: str, sesion: str, asistente: str, manera: str, texto: str,
@@ -320,6 +361,11 @@ class Turno:
         self.permisos: set[str] = set()
         self.carpeta: str | None = None
         self.t0 = time.monotonic()
+        # (0.3.1) Los tiempos del turno, para la bitácora (nada del contenido): cuándo dijo el asistente su `inicio`, si
+        # corrió en un asistente que ya estaba listo (`Espejo.dejar_listo`) y cómo terminó.
+        self.t_inicio: float | None = None
+        self.adelantado = False
+        self.estado_fin: str | None = None
         # Del cartero.
         self.urgente = False
         self.ultimo_envio = 0.0
@@ -342,6 +388,7 @@ class Turno:
                 if self.inicio_enviado:
                     return
                 self.inicio_enviado = True
+                self.t_inicio = time.monotonic()
                 self.pendientes.append(n)
                 self.pendientes += self._notas_previas
                 self._notas_previas = []
@@ -351,6 +398,7 @@ class Turno:
                 self._notas_previas = []
                 self.pendientes.append(n)
                 self.fin_encolado = True
+                self.estado_fin = n["estado"]
                 self.urgente = True
             else:
                 self.pendientes.append(n)
@@ -364,6 +412,8 @@ class Turno:
                 self.e.avisar("■ Detenido")
             else:
                 self.e.avisar("■ Con error: " + tr.para_terminal(n["mensaje"] or "", 160))
+            if self.t_inicio is not None:
+                self.e.avisar("  " + tiempos_en_texto(self.t_inicio - self.t0, n.get("segundos"), self.adelantado))
 
     def tomar_lote(self, ahora: float, intervalo: float, vaciando: bool) -> list[dict] | None:
         with self.cerrojo:
@@ -420,6 +470,12 @@ class Turno:
                         prep["nota"] = EMPIEZA_DE_CERO.format("no encontró la conversación de antes en esta computadora")
                         prep["args"] = self._args(prep, None)
                         self._una_corrida(prep)
+                    # (0.3.1) Con la carpeta todavía en la mano: el asistente del SIGUIENTE pedido de esta conversación
+                    # se deja arrancado y esperando (si se puede; si no, el siguiente arranca como siempre).
+                    try:
+                        self.e.dejar_listo(self, prep)
+                    except Exception as e:  # dejarlo listo es una ayuda: nunca tumba el turno
+                        self.e.avisar(f"  No pude dejar listo a tu asistente ({type(e).__name__}).")
                 finally:
                     cerrojo.release()
         except Exception as e:  # un turno nunca se queda sin su `fin`
@@ -548,14 +604,24 @@ class Turno:
             self.emitir(tr.nota(prep["nota"]))
         if self.asistente == "codex" and not prep["seguir"]:
             self.emitir(tr.nota(CODEX_SOLO_LEE if prep["opciones"].permisos == "solo_lee" else CODEX_SIN_PERMISOS))
-        antes = self._revisar_entre_pedidos(prep["carpeta"])  # la configuración de asistentes antes del pedido
+        # La configuración de asistentes antes del pedido. `cambio`: se encontró (y se aisló) algo desde la última revisión.
+        antes, cambio = self._revisar_entre_pedidos(prep["carpeta"])
+        # (0.3.1) El asistente que dejó listo el pedido anterior: este turno lo toma o lo deja ir (`tomar_listo`), sólo
+        # sirve si es de esta conversación, con lo mismo para arrancar, y si la carpeta no cambió desde que arrancó.
+        listo = self.e.tomar_listo(self.sesion, self.e.clave_listo(prep), None if cambio else antes)
         if antes is None:
+            if listo is not None:
+                self.e.soltar(listo)
             return None
         for texto in self.e.tomar_notas_pendientes():
             self.emitir(tr.nota(texto))
         with self.cerrojo:
             if self.detenido:
                 proc = None
+            elif listo is not None:
+                proc = self.proc = listo
+                self.adelantado = True
+                error = None
             else:
                 try:
                     proc = self.proc = lz.Proceso(prep["args"], cwd=prep["carpeta"], env=prep["env"])
@@ -565,6 +631,8 @@ class Turno:
                     proc, error = None, f"No pude arrancar {lz.NOMBRES[self.asistente]} ({type(e).__name__})."
                 else:
                     error = None
+        if proc is None and listo is not None:
+            self.e.soltar(listo)  # detenido antes de empezar: el que estaba listo también se va
         if proc is None:
             self.emitir(self._fin_detenido() if self.detenido else tr.fin_error(error))
             return None
@@ -635,19 +703,20 @@ class Turno:
             codigo = proc.esperar(5)
         return codigo
 
-    def _revisar_entre_pedidos(self, carpeta: str) -> cuarentena.Foto | None:
+    def _revisar_entre_pedidos(self, carpeta: str) -> tuple[cuarentena.Foto | None, bool]:
         """Antes de lanzar: lo que cambió desde la línea base guardada (un pedido que no terminó porque el puente se
         cayó, un proceso que escapó) va a cuarentena, y la foto limpia queda como línea base. Si la carpeta no se puede
-        revisar entera o algo no se pudo aislar, el pedido NO corre (falla cerrado)."""
+        revisar entera o algo no se pudo aislar, el pedido NO corre (falla cerrado). Devuelve (la foto, si se encontró
+        algo que cambió)."""
         ahora, nota, problema = self.e.revisar_carpeta(carpeta, self.e.fotos.leer(carpeta), DESDE_EL_ULTIMO)
         if nota:
             self.emitir(tr.nota(nota))
         if problema or ahora is None:
             self.e.avisar("  " + (problema or FOTO_INCOMPLETA))
             self._fallar(problema or FOTO_INCOMPLETA)
-            return None
+            return None, True
         self.e.fotos.guardar(carpeta, ahora)  # si el puente se cae a mitad del pedido, se compara con esto
-        return ahora
+        return ahora, bool(nota)
 
     def _revisar_cuarentena(self, carpeta: str, antes: cuarentena.Foto) -> None:
         """Después del pedido: lo que dejó o cambió en la configuración de los asistentes, a cuarentena (con una nota
@@ -750,8 +819,14 @@ class Espejo:
                  max_turnos: int = 2, tope_sin_entregar: float = 300.0, cache_llaves: float = 300.0,
                  comandos: bool = True, max_inactivo: float | None = None, marca_parar: Path | None = None,
                  plazo_salida: float = 10.0, catalogo_cada: float = CATALOGO_CADA,
-                 catalogo_reintento: float = CATALOGO_REINTENTO) -> None:
+                 catalogo_reintento: float = CATALOGO_REINTENTO, adelantar: bool = True,
+                 listo_dura: float = LISTO_DURA) -> None:
         self.cfg = cfg
+        # (0.3.1) ★ Dejar listo al asistente del siguiente pedido (`dejar_listo`): uno a la vez, `listo_dura` segundos
+        # como mucho. `obed-puente adelantar no` lo apaga (para una computadora con poca memoria).
+        self.adelantar = adelantar
+        self.listo_dura = listo_dura
+        self._listo: Listo | None = None
         # (0.3.0) Lo que ofrece cada asistente de esta computadora (su lista de modelos y sus niveles de esfuerzo,
         # sacados del propio asistente: `opciones.catalogo_claude` / `catalogo_codex`) y cuándo se pidió.
         self.catalogo_cada = catalogo_cada
@@ -859,8 +934,11 @@ class Espejo:
         if not despues.completa:
             return None, nota, FOTO_INCOMPLETA
         # Lo que se movió y ya volvió a aparecer (entre el movimiento y esta foto) no entra a la línea base como
-        # bueno: la siguiente revisión lo vuelve a ver.
-        return cuarentena.base_sin(despues, base, [r for r in movidas if r in despues.entradas]), nota, None
+        # bueno: la siguiente revisión lo vuelve a ver. (0.3.1) Salvo las reglas de Obed que acaba de volver a poner el
+        # propio puente (`_aislar`), si son EXACTAMENTE las suyas: antes se iban a cuarentena otra vez en cada pedido
+        # siguiente, con dos notas falsas por pedido («Desde el último pedido…» y «Tu asistente creó…»).
+        pendientes = [r for r in movidas if r in despues.entradas and not _son_las_reglas(carpeta, r, despues)]
+        return cuarentena.base_sin(despues, base, pendientes), nota, None
 
     def _aislar(self, carpeta: str, rutas: list[str], foto: cuarentena.Foto, base: cuarentena.Foto, quien: str
                 ) -> tuple[str | None, list[str], list[str]]:
@@ -1064,6 +1142,131 @@ class Espejo:
                 self._catalogo_siguiente = time.monotonic() + espera
             self.parar.wait(1.0)
 
+    # (0.3.1) ★ EL ASISTENTE LISTO PARA EL SIGUIENTE PEDIDO.
+    #   Arrancar Claude Code (y que conecte su MCP con DeBiens) le cuesta segundos a CADA pedido. Al terminar uno, con la
+    #   carpeta todavía tomada, se arranca el del siguiente de ESA conversación con lo mismo (sus argumentos, su entorno,
+    #   la conversación a seguir) y se deja esperando, SIN mandarle nada: sin un pedido no hace nada. Sigue siendo un
+    #   proceso por pedido, revisado antes y después; sólo cambia CUÁNDO arranca. Las reglas:
+    #     · uno a la vez, y como mucho `listo_dura` segundos (después se cierra solo);
+    #     · el siguiente pedido que vaya a arrancar un asistente, sea cual sea, lo toma o lo cierra (`tomar_listo`): sólo
+    #       lo usa si es de la misma conversación, con la misma clave (argumentos, carpeta, entorno y el contenido de los
+    #       archivos que lee al arrancar), y si la carpeta está IGUAL que cuando arrancó (la foto de la cuarentena) y la
+    #       revisión de antes del pedido no encontró nada; si no, se cierra y se arranca otro como siempre;
+    #     · al salir del chat, al cambiar el apagado de la plataforma o al olvidarse la conversación, se cierra;
+    #     · Codex no (su `exec` lee el pedido entero antes de empezar).
+    def clave_listo(self, prep: dict) -> str:
+        """Lo que tiene que ser idéntico para usar un asistente que ya arrancó: argumentos, carpeta, entorno (con su
+        llave, si la hay: sólo se guarda la huella) y el contenido de los archivos que lee al arrancar."""
+        h = hashlib.sha256()
+        h.update(json.dumps([prep["args"], prep["carpeta"], sorted(prep["env"].items())], ensure_ascii=False).encode())
+        for k in ("mcp", "reglas", "permisos"):
+            ruta = prep.get(k)
+            h.update(b"\0" + k.encode() + b"\0")
+            if ruta:
+                try:
+                    h.update(Path(ruta).read_bytes())
+                except OSError:
+                    h.update(b"\0sin-archivo")
+        return h.hexdigest()
+
+    def dejar_listo(self, t: Turno, prep: dict) -> None:
+        """Al terminar bien un turno de Claude Code (con la carpeta todavía tomada): el asistente del siguiente pedido
+        de esa conversación, arrancado y esperando. Si algo no cuadra, simplemente no se deja (el siguiente arranca
+        como siempre)."""
+        if (not self.adelantar or self.parar.is_set() or t.asistente != "claude" or t.estado_fin != "terminado"
+                or t.detenido or t.cerrado or not prep.get("mcp")):
+            return
+        with self.cerrojo:
+            if self.cola or self.activos - {t}:
+                return  # hay otro pedido en camino: ése arranca primero (y cerraría a éste)
+        previa = self.mapa.buscar(t.sesion)
+        if not previa or previa["asistente"] != "claude" or not _misma_carpeta(previa["carpeta"], prep["carpeta"]):
+            return
+        siguiente = dict(prep, seguir=previa["id"], nota=None)
+        siguiente["args"] = t._args(siguiente, previa["id"])
+        carpeta = prep["carpeta"]
+        # La misma revisión que antes de cualquier pedido: lo que haya cambiado va a cuarentena (y su nota sale en el
+        # siguiente); si cambió algo o no se pudo revisar, no se deja nada arrancado.
+        try:
+            ahora, nota, problema = self.revisar_carpeta(carpeta, self.fotos.leer(carpeta), DESDE_EL_ULTIMO)
+        except OSError:
+            return
+        if nota:
+            with self.cerrojo:
+                self._notas_pendientes.append(nota)
+        if nota or problema or ahora is None:
+            return
+        self.fotos.guardar(carpeta, ahora)
+        clave = self.clave_listo(siguiente)
+        try:
+            proc = lz.Proceso(siguiente["args"], cwd=carpeta, env=siguiente["env"])
+        except (lz.ErrorLanzar, OSError):
+            return
+        nuevo: Listo | None = Listo(t.sesion, clave, proc, carpeta, ahora)
+        reloj = threading.Timer(self.listo_dura, self._vencer_listo, args=(nuevo,))
+        reloj.daemon = True
+        nuevo.reloj = reloj
+        cerrar: list[Listo] = []
+        with self.cerrojo:
+            if self._listo is not None:
+                cerrar.append(self._listo)
+            if self.parar.is_set():  # se cerró el chat mientras arrancaba: no se queda nada
+                self._listo = None
+                cerrar.append(nuevo)
+                nuevo = None
+            else:
+                self._listo = nuevo
+        for x in cerrar:
+            self.soltar(x)
+        if nuevo is not None:
+            reloj.start()
+
+    def tomar_listo(self, sesion: str, clave: str, foto: cuarentena.Foto | None) -> lz.Proceso | None:
+        """El turno que va a arrancar un asistente toma el que estaba listo (y nadie más lo puede tomar). Se usa sólo si
+        es de esta conversación, con la misma clave, sigue vivo y a tiempo, y la carpeta está igual que cuando arrancó
+        (`foto`: la de la revisión de este pedido; None si encontró algo o no se pudo); si no, se cierra."""
+        with self.cerrojo:
+            l, self._listo = self._listo, None
+        if l is None:
+            return None
+        if l.reloj is not None:
+            l.reloj.cancel()
+        sirve = (l.sesion == sesion and l.clave == clave and foto is not None
+                 and l.foto.entradas == foto.entradas and l.foto.remotos == foto.remotos
+                 and time.monotonic() - l.nacio < self.listo_dura and l.proc.vivo())
+        if not sirve:
+            self.soltar(l)
+            return None
+        return l.proc
+
+    def soltar(self, x: "Listo | lz.Proceso") -> None:
+        """Cierra un asistente que se dejó listo (y todo su grupo), sin esperar más de unos segundos."""
+        proc = x.proc if isinstance(x, Listo) else x
+        if isinstance(x, Listo) and x.reloj is not None:
+            x.reloj.cancel()
+        try:
+            if proc.vivo():
+                proc.matar()
+            proc.esperar(5)
+        finally:
+            proc.cerrar()
+
+    def soltar_listo(self, sesion: str | None = None) -> None:
+        """Cierra el que esté listo (o sólo si es de `sesion`)."""
+        with self.cerrojo:
+            l = self._listo
+            if l is None or (sesion is not None and l.sesion != sesion):
+                return
+            self._listo = None
+        self.soltar(l)
+
+    def _vencer_listo(self, l: Listo) -> None:
+        with self.cerrojo:
+            if self._listo is not l:
+                return
+            self._listo = None
+        self.soltar(l)
+
     def comando_puente(self) -> list[str]:
         if self._comando is None:
             self._comando = asistentes.comando_puente()
@@ -1147,6 +1350,7 @@ class Espejo:
             cambio = encendidos != self.comandos_plataforma
             self.comandos_plataforma = encendidos
         if cambio:
+            self.soltar_listo()  # (0.3.1) arrancó con lo de antes: el siguiente pedido arranca otro, con lo de ahora
             self.avisar(PLATAFORMA_ENCENDIO if encendidos else PLATAFORMA_APAGO)
 
     def _conectado(self) -> None:
@@ -1272,6 +1476,7 @@ class Espejo:
                 t.terminado = True
             self.turnos.pop(t.id, None)
         t.olvidar()
+        self.soltar_listo(t.sesion)  # (0.3.1) DeBiens ya no quiere esa conversación aquí
 
     def turno_terminado(self, t: Turno) -> None:
         with self.cerrojo:
@@ -1514,6 +1719,7 @@ class Espejo:
         for t in activos:
             if t.proc is not None and t.proc.vivo():
                 t.proc.matar()
+        self.soltar_listo()  # (0.3.1) el que estaba listo para el siguiente pedido, también
 
 
 def _capturar_senales() -> dict:
