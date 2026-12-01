@@ -1310,7 +1310,10 @@ class Espejo:
 
     def soltar_en_otro_hilo(self, x: "Listo | lz.Proceso") -> None:
         """Lo mismo, sin hacer esperar a quien lo pide (un pedido que va a arrancar, la espera larga)."""
-        threading.Thread(target=self.soltar, args=(x,), name="soltar-listo", daemon=True).start()
+        try:
+            threading.Thread(target=self.soltar, args=(x,), name="soltar-listo", daemon=True).start()
+        except RuntimeError:  # sin hilos disponibles: aquí mismo, para que no quede vivo fuera de su lugar
+            self.soltar(x)
 
     def soltar_listo(self, sesion: str | None = None, *, esperar: bool = True) -> None:
         """Cierra el que esté listo (o sólo si es de `sesion`). `esperar=False`: en otro hilo."""

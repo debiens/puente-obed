@@ -212,8 +212,11 @@ class Adelantar(ConEspejo):
 
         def revisar_(e, *a, **k):
             r = revisar(e, *a, **k)
-            if "t" in estado:
-                estado["t"].cerrado = True
+            t = estado.get("t")
+            if t is not None:
+                # Cuando el fin ya llegó a DeBiens, DeBiens lo olvida por el camino de verdad, justo ahora.
+                self.db.fin_de(t.id)
+                e._olvidar(t)
             return r
 
         with mock.patch.object(espejo.Espejo, "dejar_listo", dejar_), \

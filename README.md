@@ -365,8 +365,10 @@ conecta su MCP con DeBiens). La 0.3.1 lo recorta así:
   carpeta y la conversación a seguir), y lo deja esperando **sin mandarle nada**: sin un pedido no hace nada. Cuando
   llega tu siguiente pedido, empieza al instante. Sigue siendo un asistente por pedido, revisado antes y después; sólo
   cambia cuándo arranca. **Sólo se usa** si el pedido es de la misma conversación, con exactamente lo mismo para
-  arrancar, y si la carpeta está igual que cuando arrancó y la revisión de antes del pedido no encontró nada; si no, se
-  cierra y se arranca otro, como siempre. Espera **10 minutos como mucho**, uno a la vez, y se cierra al salir del chat,
+  arrancar (también el mismo programa: si actualizaste tu asistente, se arranca el nuevo), si la carpeta es la misma
+  (no otra con el mismo nombre) y está igual que cuando arrancó, y si la revisión de antes del pedido no encontró nada;
+  si no, se cierra y se arranca otro, como siempre. Al cerrarlo, primero se le cierra la entrada y sale solo; si el
+  puente se cae de golpe, tu asistente listo también sale (no recibió nada y se queda sin entrada). Espera **10 minutos como mucho**, uno a la vez, y se cierra al salir del chat,
   si DeBiens apaga los comandos o si otra conversación usa la computadora. Mientras espera ocupa memoria (unos 250 MB
   con Claude Code): en una computadora con poca, `obed-puente adelantar no` lo apaga. Codex no (`codex exec` lee el
   pedido entero antes de empezar).
