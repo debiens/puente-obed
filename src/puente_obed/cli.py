@@ -48,6 +48,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("diagnostico", help="Lo que se le manda a soporte: sin llaves ni datos.")
     ca = sub.add_parser("carpeta", help="Ve o cambia la carpeta de trabajo.")
     ca.add_argument("ruta", nargs="?", help="Sin ruta: el selector del sistema.")
+    ca.add_argument("--recomendada", action="store_true",
+                    help="La recomendada: «DeBiens/Obed» dentro de tu carpeta de Documentos (la crea si no existe).")
     m = sub.add_parser("mcp", help="El servidor MCP local (lo arranca tu asistente).")
     m.add_argument("--config", help="La carpeta de configuración (la pone el instalador).")
     es = sub.add_parser("espejo", help="El chat de Obed en DeBiens maneja a tu asistente en esta computadora (Ctrl+C sale).")
@@ -87,7 +89,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.comando == "diagnostico":
             return acciones.cmd_diagnostico()
         if args.comando == "carpeta":
-            return acciones.cmd_carpeta(args.ruta)
+            if args.ruta and args.recomendada:
+                print("Elige una ruta o --recomendada, no las dos.")
+                return 2
+            return acciones.cmd_carpeta(args.ruta, recomendada=args.recomendada)
         if args.comando == "mcp":
             if args.config:
                 _usar_config(args.config)

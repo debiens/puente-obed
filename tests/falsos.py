@@ -64,6 +64,8 @@ class DeBiensFalso:
         self.permisos_espejo: dict[str, dict] = {}
         self.siempre: set[str] = set()                    # huellas o herramientas cubiertas por «Siempre»
         self.errores_espejo: list[str] = []               # lo que este falso rechazó por mal formado
+        self.catalogos: list[dict] = []                   # (0.3.0) lo que contó el puente de sus asistentes
+        self.catalogo_404 = False                         # un DeBiens sin la ruta del catálogo
         self.hilo = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self.hilo.start()
 
@@ -74,11 +76,13 @@ class DeBiensFalso:
             self.espejo_cond.notify_all()
 
     def dar_turno(self, texto: str, *, sesion: str | None = None, asistente: str = "claude",
-                  manera: str = "suscripcion", turno: str | None = None) -> tuple[str, str]:
+                  manera: str = "suscripcion", turno: str | None = None, opciones: object = None) -> tuple[str, str]:
         turno = turno or str(uuid.uuid4())
         sesion = sesion or str(uuid.uuid4())
-        self._entregar("turnos", {"turno": turno, "sesion": sesion, "asistente": asistente, "manera": manera,
-                                  "texto": texto})
+        x = {"turno": turno, "sesion": sesion, "asistente": asistente, "manera": manera, "texto": texto}
+        if opciones is not None:
+            x["opciones"] = opciones
+        self._entregar("turnos", x)
         return turno, sesion
 
     def decidir(self, permiso: str, decision: str, motivo: str = "pantalla") -> None:
@@ -323,6 +327,15 @@ class _Manejador(BaseHTTPRequestHandler):
             return self._eventos(d, len(crudo))
         if p == "/api/obed/espejo/permisos":
             return self._permisos(d)
+        if p == "/api/obed/espejo/catalogo":
+            if app.catalogo_404:
+                return self._json(404, {"error": "no"})
+            if set(d) != {"version", "asistentes", "carpeta"} or set(d["asistentes"]) != {"claude", "codex"}:
+                return self._malo(f"catalogo con campos {sorted(d)}")
+            with app.espejo_cond:
+                app.catalogos.append(d)
+                app.espejo_cond.notify_all()
+            return self._json(200, {"ok": True})
         return self._json(404, {"error": "no"})
 
     def _malo(self, por: str) -> None:

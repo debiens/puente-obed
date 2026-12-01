@@ -14,7 +14,7 @@ from puente_obed import VERSION, asistentes, dialogos, manejador
 from puente_obed import config as cfgmod
 from puente_obed import llavero, oauth
 from puente_obed.candado import Candado, CandadoOcupado
-from puente_obed.carpeta import Carpeta, ErrorCarpeta, comprobar_raiz_guardada, validar_raiz
+from puente_obed.carpeta import Carpeta, ErrorCarpeta, carpeta_recomendada, comprobar_raiz_guardada, validar_raiz
 from puente_obed.descargas import prefijos_permitidos
 from puente_obed.herramientas import Herramientas
 from puente_obed.red import ErrorRed
@@ -55,9 +55,26 @@ def describir_vinculo(info: dict) -> str:
 
 # ── La carpeta ────────────────────────────────────────────────────────────────
 
-def elegir_carpeta(ruta: str | None = None, *, ensayo: bool = False, confirmar=dialogos.confirmar,
-                   elegir=dialogos.elegir_carpeta, inicial: str | None = None) -> Path | None:
-    """Elige (con el selector del sistema si no viene la ruta), valida y pide «Sí, confío». None si no se eligió."""
+def elegir_carpeta(ruta: str | None = None, *, ensayo: bool = False, confirmar=None, elegir=None,
+                   inicial: str | None = None, ofrecer_recomendada: bool = True) -> Path | None:
+    """Elige, valida y pide «Sí, confío». None si no se eligió. (0.3.0) Sin ruta, primero ofrece la ★ RECOMENDADA
+    («DeBiens/Obed» dentro de Documentos): «Sí» la usa (y la crea); «No» abre el selector del sistema."""
+    confirmar = confirmar or dialogos.confirmar
+    elegir = elegir or dialogos.elegir_carpeta
+    recomendada = None
+    if not ruta and ofrecer_recomendada:
+        try:
+            recomendada = validar_raiz(carpeta_recomendada())
+        except (ErrorCarpeta, OSError):
+            recomendada = None
+        if recomendada is not None and not (inicial and os.path.normcase(os.path.normpath(inicial))
+                                            == os.path.normcase(os.path.normpath(str(recomendada)))):
+            if confirmar(TITULO, f"¿Dónde guarda Obed lo que crea (documentos, hojas, PDF)?\n\nLa recomendada:\n"
+                                 f"{recomendada}\n\n«Sí» la usa (la crea si no existe): tu asistente podrá crear y leer "
+                                 "documentos de DeBiens SÓLO dentro de ella. «No» te deja elegir otra."):
+                if not ensayo:
+                    recomendada.mkdir(parents=True, exist_ok=True)
+                return recomendada
     if not ruta:
         ruta = elegir("Elige la carpeta de trabajo de DeBiens (o crea una nueva)", inicial)
     if not ruta:
@@ -71,10 +88,12 @@ def elegir_carpeta(ruta: str | None = None, *, ensayo: bool = False, confirmar=d
     return raiz
 
 
-def cmd_carpeta(ruta: str | None) -> int:
+def cmd_carpeta(ruta: str | None, *, recomendada: bool = False) -> int:
     cfg = cfgmod.leer_config()
     if not ruta and cfg.carpeta:
         print(f"Carpeta de trabajo de ahora: {cfg.carpeta}")
+    if recomendada:
+        ruta = str(carpeta_recomendada())
     try:
         raiz = elegir_carpeta(ruta, inicial=cfg.carpeta)
     except ErrorCarpeta as e:

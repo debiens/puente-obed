@@ -104,6 +104,78 @@ class ErrorCarpeta(ValueError):
     """Lo que no se deja hacer; el texto es para la persona (y para el asistente)."""
 
 
+# ── (0.3.0) La carpeta recomendada: «DeBiens/Obed» dentro de Documentos ─────────
+# ★ Es donde Obed guarda lo que crea si la persona no elige otra. La carpeta de Documentos es la del sistema: en Windows,
+#   la que dice el propio Windows (`SHGetKnownFolderPath`, también si está en OneDrive); en Linux, la de
+#   `user-dirs.dirs` (`XDG_DOCUMENTS_DIR`, «Documentos» en un escritorio en español); en macOS, ~/Documents. Se elige
+#   igual que cualquier otra: con su confirmación en la computadora y `validar_raiz`.
+FOLDERID_DOCUMENTS = "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}"
+
+
+def _documentos_windows() -> str | None:  # pragma: no cover - sólo en Windows
+    try:
+        import ctypes
+        import uuid as uuidmod
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD),
+                        ("Data4", ctypes.c_ubyte * 8)]
+
+        u = uuidmod.UUID(FOLDERID_DOCUMENTS)
+        guid = GUID(u.fields[0], u.fields[1], u.fields[2], (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:]))
+        ptr = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ptr)) != 0:
+            return None
+        try:
+            return ptr.value
+        finally:
+            ctypes.windll.ole32.CoTaskMemFree(ptr)
+    except Exception:
+        return None
+
+
+def _documentos_xdg(casa: Path) -> Path | None:
+    """`XDG_DOCUMENTS_DIR` de `user-dirs.dirs` (sólo «$HOME/…» o una ruta absoluta; si apunta a la casa entera, no)."""
+    from puente_obed import config as cfgmod
+
+    base = os.environ.get("XDG_CONFIG_HOME")
+    conf = Path(base) if base and os.path.isabs(base) else casa / ".config"
+    try:
+        texto = cfgmod.leer_seguro(conf / "user-dirs.dirs", 64_000).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+    for linea in texto.splitlines():
+        m = re.fullmatch(r'\s*XDG_DOCUMENTS_DIR\s*=\s*"([^"]*)"\s*', linea)
+        if not m:
+            continue
+        v = m.group(1)
+        if v.startswith("$HOME/"):
+            p = casa / v[len("$HOME/"):]
+        elif v.startswith("/") and "$" not in v:
+            p = Path(v)
+        else:
+            return None
+        p = Path(os.path.normpath(str(p)))
+        return None if os.path.normcase(str(p)) == os.path.normcase(str(casa)) else p
+    return None
+
+
+def carpeta_documentos() -> Path:
+    casa = Path.home()
+    if ES_WINDOWS:  # pragma: no cover - sólo en Windows
+        p = _documentos_windows()
+        return Path(p) if p else casa / "Documents"
+    if sys.platform == "darwin":  # pragma: no cover - sólo en macOS
+        return casa / "Documents"
+    return _documentos_xdg(casa) or casa / "Documents"
+
+
+def carpeta_recomendada() -> Path:
+    """★ «DeBiens/Obed» dentro de Documentos."""
+    return carpeta_documentos() / "DeBiens" / "Obed"
+
+
 # ── La carpeta que elige la persona ───────────────────────────────────────────
 
 def _dentro(hijo: str, padre: str) -> bool:

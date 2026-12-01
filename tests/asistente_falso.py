@@ -61,17 +61,48 @@ def salir(o):
 
 # ── Como Claude Code ─────────────────────────────────────────────────────────
 
+MODELOS_CLAUDE = [
+    {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5.5 · Best for everyday tasks",
+     "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+     "resolvedModel": "claude-opus-5-5"},
+    {"value": "opus", "displayName": "Opus 5.5", "description": "For complex work", "supportsEffort": True,
+     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "resolvedModel": "claude-opus-5-5"},
+    {"value": "sonnet", "displayName": "Sonnet 5.5", "description": "Most efficient", "supportsEffort": True,
+     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "resolvedModel": "claude-sonnet-5-5"},
+    {"value": "claude-opus-4-6", "displayName": "Opus 4.6", "description": "Older", "supportsEffort": True,
+     "supportedEffortLevels": ["low", "medium", "high", "max"], "resolvedModel": "claude-opus-4-6"},
+    {"value": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5", "description": "Fastest",
+     "resolvedModel": "claude-haiku-4-5-20251001"},
+    {"value": "--malo; rm -rf /", "displayName": "Inyección", "description": "no debe pasar"},
+]
+MODELOS_CODEX = {"models": [
+    {"slug": "gpt-falso-sol", "display_name": "GPT Falso Sol", "description": "Para todos los días",
+     "default_reasoning_level": "medium", "visibility": "list", "priority": 2,
+     "supported_reasoning_levels": [{"effort": "low", "description": "l"}, {"effort": "medium", "description": "m"},
+                                    {"effort": "high", "description": "h"}]},
+    {"slug": "gpt-falso-astra", "display_name": "GPT Falso Astra", "description": "Para lo difícil",
+     "visibility": "list", "priority": 1,
+     "supported_reasoning_levels": [{"effort": "high", "description": "h"}, {"effort": "xhigh", "description": "x"},
+                                    {"effort": "persistent", "description": "no"}]},
+    {"slug": "gpt-oculto", "display_name": "Oculto", "visibility": "hide", "priority": 0,
+     "supported_reasoning_levels": []},
+]}
+
 def claude(args):
     if "--version" in args:
         print("2.1.332 (Claude Code)")
         return 0
-    anotar({"tipo": "arranque", "modo": "claude", "argv": args, "cwd": os.getcwd(),
+    # El saludo con que el puente pide la lista de modelos (sin `--permission-prompt-tool`: no es un pedido) se anota
+    # aparte, como «saludo», para no confundirlo con un turno.
+    es_saludo = "--permission-prompt-tool" not in args
+    anotar({"tipo": "saludo" if es_saludo else "arranque", "modo": "claude", "argv": args, "cwd": os.getcwd(),
             "env": {k: os.environ.get(k) for k in VARIABLES}})
     entradas = queue.Queue()
 
     def lector():
         for linea in sys.stdin:
-            anotar({"tipo": "entrada", "linea": linea})
+            if not es_saludo:
+                anotar({"tipo": "entrada", "linea": linea})
             entradas.put(linea)
         entradas.put(None)
 
@@ -94,6 +125,17 @@ def claude(args):
         sys.stderr.write("error: unknown option '--restricted'\n")
         return 1
     primera = json.loads(siguiente())
+    if primera.get("type") == "control_request" and primera["request"].get("subtype") == "initialize":
+        # El saludo del protocolo (lo que pide el puente para saber los modelos): contesta como Claude Code, con su cuenta
+        # (que el puente NO debe mandar a ningún lado) y sus modelos.
+        salir({"type": "control_response", "response": {
+            "subtype": "success", "request_id": primera["request_id"], "pending_permission_requests": [],
+            "response": {"commands": [], "account": {"email": "persona@ejemplo.test", "subscriptionType": "max"},
+                         "claude_code_version": "2.1.332", "current_permission_mode": "plan",
+                         "models": json.loads(os.environ.get("FALSO_MODELOS") or json.dumps(MODELOS_CLAUDE))}}})
+        if siguiente(30) is None:
+            return 0
+        return 0
     texto = primera["message"]["content"]
     sigue = "--resume" in args
     if "falla_resume" in texto and sigue:
@@ -137,6 +179,9 @@ def claude(args):
         salir({"type": "control_request", "request_id": "r-otro", "request": {"subtype": "hook_callback"}})
         r = esperar_control("r-otro")
         texto_de("otro:" + r.get("subtype", "?"))
+        resultado()
+    elif "propon_plan" in texto:
+        pedir("req-plan", "ExitPlanMode", {})
         resultado()
     elif "permiso_cmd" in texto:
         entrada = {"command": os.environ["FALSO_COMANDO"]}
@@ -223,6 +268,12 @@ def claude(args):
 def codex(args):
     if "--version" in args:
         print("codex-cli 0.99.0")
+        return 0
+    if args[:2] == ["debug", "models"]:
+        anotar({"tipo": "saludo", "modo": "codex", "argv": args})
+        if os.environ.get("FALSO_CODEX_MODELOS_FALLA") and "--bundled" not in args:
+            return 2
+        print(json.dumps(MODELOS_CODEX))
         return 0
     texto = sys.stdin.read()
     anotar({"tipo": "arranque", "modo": "codex", "argv": args, "cwd": os.getcwd(),

@@ -7,7 +7,9 @@ que el asistente pide permiso para hacer lo contesta la persona en DeBiens (Perm
 respuesta en 15 minutos, se niega). Detener = Esc. Cada chat de DeBiens sigue la misma conversación del asistente.
 
 El protocolo (rutas, cuerpos, topes) es el «espejo B» v1: `POST /api/obed/espejo/pedidos` (la espera larga),
-`/eventos` (los lotes de un turno) y `/permisos` (lo que pide el asistente).
+`/eventos` (los lotes de un turno) y `/permisos` (lo que pide el asistente). (0.3.0) Cada pedido puede traer las
+`opciones` que eligió la persona (modelo, esfuerzo y modo de permisos: `opciones.py` las lee contra listas cerradas), y
+el puente le cuenta a DeBiens lo que ofrece cada asistente de esta computadora y la carpeta (`/catalogo`).
 
 Lo que nunca sale de la computadora: la sesión del asistente, su llave de API y los tokens del vínculo. Todo texto que
 sale pasa antes por `ocultar.py` (§4).
@@ -33,6 +35,7 @@ from puente_obed import VERSION, asistentes, cuarentena
 from puente_obed import config as cfgmod
 from puente_obed import lanzador as lz
 from puente_obed import llavero, oauth, ocultar, red
+from puente_obed import opciones as op
 from puente_obed import traduccion as tr
 from puente_obed.candado import Candado, CandadoOcupado
 from puente_obed.carpeta import ErrorCarpeta, comprobar_raiz_guardada
@@ -42,6 +45,9 @@ from puente_obed.ocultar import Ocultador
 RUTA_PEDIDOS = "/api/obed/espejo/pedidos"
 RUTA_EVENTOS = "/api/obed/espejo/eventos"
 RUTA_PERMISOS = "/api/obed/espejo/permisos"
+RUTA_CATALOGO = "/api/obed/espejo/catalogo"
+CATALOGO_CADA = 6 * 3600.0      # la lista de modelos de cada asistente se vuelve a pedir cada 6 horas
+CATALOGO_REINTENTO = 300.0      # si no se pudo mandar, se reintenta a los 5 minutos
 ASISTENTES = ("claude", "codex")
 MANERAS = ("suscripcion", "llave_propia")
 DECISIONES = ("permitir", "siempre", "negar")
@@ -61,6 +67,9 @@ VUELVE_A_CONECTAR = ("DeBiens ya no reconoce esta computadora: vuelve a conectar
                      "esta computadora» en DeBiens u «obed-puente conectar»).")
 SALIDA = "Se cerró el Puente de Obed en esta computadora."
 SIN_ENTREGAR = "Se perdió la conexión con DeBiens y no podías ver ni detener a tu asistente: lo detuve."
+# (0.3.0) En «sólo lee» (★ en Codex), su caja de arena no deja cambiar ningún archivo.
+CODEX_SOLO_LEE = ("Con Codex no hay botones de permiso: trabaja sin preguntarte, pero en «Automático para lo que sólo lee» "
+                  "no cambia ningún archivo (sus comandos corren en su caja de arena de sólo lectura).")
 CODEX_SIN_PERMISOS = ("Con Codex no hay botones de permiso: trabaja sin preguntarte, pero sólo puede cambiar archivos "
                       "dentro de tu carpeta de trabajo (sus comandos corren en su caja de arena).")
 EMPIEZA_DE_CERO = "Tu asistente empieza sin recordar lo anterior: {}."
@@ -282,8 +291,11 @@ class Permiso:
 # ── Un turno ─────────────────────────────────────────────────────────────────
 
 class Turno:
-    def __init__(self, espejo: "Espejo", ident: str, sesion: str, asistente: str, manera: str, texto: str) -> None:
+    def __init__(self, espejo: "Espejo", ident: str, sesion: str, asistente: str, manera: str, texto: str,
+                 opciones: object = None) -> None:
         self.e = espejo
+        self.opciones_crudas = opciones
+        self.modo: str | None = None  # el modo de permisos con que corre (lo fija `_preparar`)
         self.id = ident
         self.sesion = sesion
         self.asistente = asistente
@@ -433,12 +445,15 @@ class Turno:
         self.emitir(tr.fin_error(mensaje))
 
     def _args(self, prep: dict, seguir: str | None) -> list[str]:
+        o: op.Opciones = prep["opciones"]
         if self.asistente == "claude":
             # Con comandos sólo si los deja esta computadora Y la plataforma (al aceptar el pedido y ahora).
             comandos = self.e.comandos and self.plataforma and self.e.comandos_plataforma
             return lz.args_claude(prep["exe"], prep["mcp"], seguir, reglas=prep.get("reglas"), comandos=comandos,
-                                  permisos=prep.get("permisos"))
-        return lz.args_codex(prep["exe"], prep["carpeta"], seguir)
+                                  permisos=prep.get("permisos"), modo=o.permisos, modelo=o.modelo,
+                                  esfuerzo=o.esfuerzo)
+        return lz.args_codex(prep["exe"], prep["carpeta"], seguir, modo=o.permisos, modelo=o.modelo,
+                             esfuerzo=o.esfuerzo)
 
     def _preparar(self) -> dict | None:
         nombre = lz.NOMBRES[self.asistente]
@@ -487,8 +502,18 @@ class Turno:
                 return None
             self.e.oc.agregar(llave)
         self.carpeta = str(carpeta)
+        # (0.3.0) Lo que eligió la persona, contra las listas cerradas y la lista de modelos del propio asistente (que se
+        # pide aquí sólo si hace falta: si el pedido trae modelo o esfuerzo).
+        crudas = self.opciones_crudas if isinstance(self.opciones_crudas, dict) else {}
+        hace_falta = crudas.get("modelo") is not None or crudas.get("esfuerzo") is not None
+        catalogo = self.e.catalogo_de(self.asistente, pedir=hace_falta)
+        opciones = op.de_debiens(self.asistente, self.opciones_crudas, catalogo)
+        self.modo = opciones.permisos
+        self.emitir(tr.nota(opciones.texto(self.asistente, catalogo)))
+        for texto in opciones.notas:
+            self.emitir(tr.nota(texto))
         prep: dict = {"exe": exe, "carpeta": str(carpeta), "env": lz.entorno(self.asistente, self.manera, llave),
-                      "nota": None, "mcp": None}
+                      "nota": None, "mcp": None, "opciones": opciones}
         previa = self.e.mapa.buscar(self.sesion)
         seguir = None
         if previa:
@@ -502,8 +527,8 @@ class Turno:
         if self.asistente == "claude":
             try:
                 prep["mcp"] = str(lz.escribir_mcp_config(self.e.comando_puente()))
-                prep["reglas"] = str(lz.escribir_reglas(str(carpeta)))
-                prep["permisos"] = str(lz.escribir_permisos())
+                prep["reglas"] = str(lz.escribir_reglas(str(carpeta), opciones.permisos))
+                prep["permisos"] = str(lz.escribir_permisos(opciones.permisos))
             except OSError as e:
                 self._fallar(f"No pude preparar las herramientas de DeBiens para {nombre} ({type(e).__name__}).")
                 return None
@@ -521,7 +546,7 @@ class Turno:
         if prep["nota"]:
             self.emitir(tr.nota(prep["nota"]))
         if self.asistente == "codex" and not prep["seguir"]:
-            self.emitir(tr.nota(CODEX_SIN_PERMISOS))
+            self.emitir(tr.nota(CODEX_SOLO_LEE if prep["opciones"].permisos == "solo_lee" else CODEX_SIN_PERMISOS))
         antes = self._revisar_entre_pedidos(prep["carpeta"])  # la configuración de asistentes antes del pedido
         if antes is None:
             return None
@@ -653,6 +678,12 @@ class Turno:
 
     def _permiso(self, proc: lz.Proceso, rid: object, req: dict) -> None:
         entrada = req.get("input")
+        if self.modo == "plan" and req.get("tool_name") == "ExitPlanMode":
+            # «Plan: sólo propone»: no se sale del plan desde aquí (la persona cambia el modo en DeBiens).
+            proc.escribir_json({"type": "control_response", "response": {
+                "subtype": "success", "request_id": rid,
+                "response": {"behavior": "deny", "message": op.SALIR_DEL_PLAN}}})
+            return
         if isinstance(entrada, dict):
             decision, motivo = self.e.pedir_permiso(self, tr.a_texto(req.get("tool_name")) or "?", entrada,
                                                     _motivo_de(req))
@@ -717,8 +748,18 @@ class Espejo:
                  espera_apagado: float = 60.0, espera_rechazo: float = 60.0, tiempo_pedidos: float = 40.0,
                  max_turnos: int = 2, tope_sin_entregar: float = 300.0, cache_llaves: float = 300.0,
                  comandos: bool = True, max_inactivo: float | None = None, marca_parar: Path | None = None,
-                 plazo_salida: float = 10.0) -> None:
+                 plazo_salida: float = 10.0, catalogo_cada: float = CATALOGO_CADA,
+                 catalogo_reintento: float = CATALOGO_REINTENTO) -> None:
         self.cfg = cfg
+        # (0.3.0) Lo que ofrece cada asistente de esta computadora (su lista de modelos y sus niveles de esfuerzo,
+        # sacados del propio asistente: `opciones.catalogo_claude` / `catalogo_codex`) y cuándo se pidió.
+        self.catalogo_cada = catalogo_cada
+        self.catalogo_reintento = catalogo_reintento
+        self._catalogos: dict[str, tuple[float, dict | None]] = {}
+        self._catalogo_cerrojo = threading.Lock()
+        self._catalogo_envio = threading.Lock()
+        self._catalogo_enviado: str | None = None
+        self._catalogo_siguiente = 0.0
         self.plazo_salida = plazo_salida  # tras salir el asistente, cuánto se espera a que alguien suelte su salida
         # (en segundo plano) se cierra solo tras `max_inactivo` segundos sin pedidos, o si aparece `marca_parar`
         # (`obed-puente espejo --parar`): un chat que nadie usa no se queda escuchando para siempre.
@@ -911,6 +952,99 @@ class Espejo:
             except llavero.SinLlavero:
                 pass
 
+    # (0.3.0) El catálogo de cada asistente: se pide al propio asistente (nunca se inventa) y se guarda unas horas.
+    def catalogo_de(self, asistente: str, *, pedir: bool = True) -> dict | None:
+        """Lo que ofrece `asistente` en esta computadora, o None (no está, no contestó, o `pedir` es False y no se ha
+        pedido todavía). Un solo pedido a la vez."""
+        with self._catalogo_cerrojo:
+            cuando, valor = self._catalogos.get(asistente, (None, None))
+            if cuando is not None and time.monotonic() - cuando < self.catalogo_cada:
+                return valor
+            if not pedir:
+                return valor
+            exe = self.buscar(asistente)
+            valor = None
+            if exe:
+                cwd = str(cfgmod.asegurar_carpeta_config())
+                valor = (op.catalogo_claude(exe, cwd=cwd) if asistente == "claude"
+                         else op.catalogo_codex(exe, cwd=cwd))
+            self._catalogos[asistente] = (time.monotonic(), valor)
+            return valor
+
+    def cuerpo_catalogo(self) -> dict:
+        """Lo que se le cuenta a DeBiens: por asistente, su lista (sin nada de su cuenta) y la carpeta de trabajo (con
+        «~» en vez de la carpeta de la persona) y si es la recomendada. Cada texto pasa por el ocultador."""
+        from puente_obed.carpeta import carpeta_recomendada
+
+        def limpio(v: object, tope: int) -> str | None:
+            if not isinstance(v, str) or not v:
+                return None
+            return tr.recortar(self.oc(tr.para_terminal(v, tope)), tope) or None
+
+        asistentes: dict[str, dict | None] = {}
+        for a in ASISTENTES:
+            cat = self.catalogo_de(a) if self.buscar(a) else None
+            if not cat:
+                asistentes[a] = None
+                continue
+            asistentes[a] = {
+                "fuente": "asistente", "version": limpio(cat.get("version"), 40),
+                "predeterminado": limpio(cat.get("predeterminado"), 80),
+                "esfuerzos_predeterminado": cat.get("esfuerzos_predeterminado"),
+                "modelos": [{"id": m["id"], "nombre": limpio(m.get("nombre"), 80) or m["id"],
+                             "descripcion": limpio(m.get("descripcion"), 200), "esfuerzos": m.get("esfuerzos")}
+                            for m in cat.get("modelos") or []][:op.TOPE_MODELOS]}
+        try:
+            carpeta = cfgmod.leer_config().carpeta
+        except cfgmod.ErrorConfig:
+            carpeta = None
+        try:
+            recomendada = carpeta_recomendada()
+        except OSError:
+            recomendada = None
+        return {"version": VERSION, "asistentes": asistentes,
+                "carpeta": {"ruta": limpio(cfgmod.casa_corta(carpeta), 300) if carpeta else None,
+                            "recomendada": bool(carpeta and recomendada and _misma_carpeta(carpeta, str(recomendada)))}}
+
+    def mandar_catalogo(self) -> bool | None:
+        """Lo manda si cambió desde el último que DeBiens aceptó. True si se mandó o no hacía falta; None si este DeBiens
+        no tiene la ruta (404); False si no se pudo (se reintenta después). Uno a la vez."""
+        with self._catalogo_envio:
+            return self._mandar_catalogo()
+
+    def _mandar_catalogo(self) -> bool | None:
+        cuerpo = self.cuerpo_catalogo()
+        huella = json.dumps(cuerpo, sort_keys=True, ensure_ascii=False)
+        if huella == self._catalogo_enviado:
+            return True
+        try:
+            estado, d = self.cliente.post(RUTA_CATALOGO, cuerpo)
+        except Desconectado as e:
+            self._fatal(str(e))
+            return False
+        except (red.ErrorRed, oauth.ErrorVinculo):
+            return False
+        if estado == 404:
+            return None
+        if estado == 200 and isinstance(d, dict) and d.get("ok") is True:
+            self._catalogo_enviado = huella
+            return True
+        return False
+
+    def _vigilar_catalogo(self) -> None:
+        """Al abrir el chat y luego cada medio minuto: si cambió lo que se le cuenta a DeBiens (otra carpeta, otra versión
+        de un asistente, su lista renovada cada 6 horas), se manda. Sin la ruta en el servidor, se vuelve a probar en 6
+        horas."""
+        while not self.parar.is_set():
+            if time.monotonic() >= self._catalogo_siguiente:
+                try:
+                    r = self.mandar_catalogo()
+                except Exception:  # nada de esto tumba el chat
+                    r = False
+                espera = 30.0 if r else (self.catalogo_cada if r is None else self.catalogo_reintento)
+                self._catalogo_siguiente = time.monotonic() + espera
+            self.parar.wait(1.0)
+
     def comando_puente(self) -> list[str]:
         if self._comando is None:
             self._comando = asistentes.comando_puente()
@@ -1057,7 +1191,8 @@ class Espejo:
                 self.vistos.popitem(last=False)
             asistente = x.get("asistente") if x.get("asistente") in ASISTENTES else "claude"
             texto = x.get("texto")
-            t = Turno(self, tid, x.get("sesion"), asistente, x.get("manera"), texto if isinstance(texto, str) else "")
+            t = Turno(self, tid, x.get("sesion"), asistente, x.get("manera"), texto if isinstance(texto, str) else "",
+                      x.get("opciones"))
             t.plataforma = self.comandos_plataforma
             problema = None
             if not tr.es_uuid(x.get("sesion")):
@@ -1279,9 +1414,11 @@ class Espejo:
         self.avisar("Conectando con DeBiens…")
         cartero = threading.Thread(target=self._cartero, name="cartero", daemon=True)
         espera = threading.Thread(target=self._bucle, name="pedidos", daemon=True)
-        self._hilos = [cartero, espera]
+        catalogo = threading.Thread(target=self._vigilar_catalogo, name="catalogo", daemon=True)
+        self._hilos = [cartero, espera, catalogo]
         cartero.start()
         espera.start()
+        catalogo.start()
         viejas = _capturar_senales()
         try:
             try:

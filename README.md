@@ -189,20 +189,22 @@ si pasa de 20,000 caracteres, si lleva algo que el puente reconoce como credenci
 etiquetas, rellenos o el blanco de braille: la misma lista que usa DeBiens, y en la duda, se niega). Te lo dice en la
 terminal, y tu asistente sabe por sus reglas que un comando con un secreto se niega.
 
-Lo que **no** te pregunta: cambiar archivos **dentro** de la carpeta de trabajo, usar las herramientas de DeBiens (y
-lo de dinero o estado igual espera tu clic en *Para confirmar*) y, con los comandos encendidos, los comandos que
-Claude Code da por seguros: los de sólo leer (como `ls` o `cat`) y los de archivos dentro de la carpeta (como `mkdir`
-o `cp`).
+Qué **no** te pregunta depende del modo de permisos que elijas en DeBiens (abajo, «Modelo, esfuerzo, permisos y
+carpeta»): con ★ «Preguntar cada vez», nada de la computadora corre sin tu respuesta; con «sólo lee», leer la carpeta;
+con «editar en la carpeta», también cambiar archivos **dentro** de ella. Usar las herramientas de DeBiens no pregunta
+en ningún modo (lo de dinero o estado igual espera tu clic en *Para confirmar*). **Un comando pregunta siempre**, en
+todos los modos (desde la 0.3.0 también los que Claude Code daría por seguros, como `ls`, `cat`, `mkdir` o `cp`).
 
 **El modo restringido de Claude Code.** El puente lanza tu Claude Code, sin modificarlo, en su modo restringido
 (`--restricted`): sus herramientas de archivos quedan **dentro de la carpeta de trabajo**, no carga la configuración de
 tu usuario ni la que haya en la carpeta (así, un archivo de configuración o unos ganchos que un pedido anterior
 hubiera dejado en la carpeta no corren solos en el siguiente), y escribir configuración, git o herramientas también te
 pide permiso en DeBiens. Las reglas de Obed para el chat van aparte, en la carpeta de configuración del puente
-(`espejo-reglas.md`), no en la carpeta de trabajo, donde tu asistente escribe. Además va sin habilidades ni comandos
+(`espejo-reglas-<modo>.md`, una por modo de permisos), no en la carpeta de trabajo, donde tu asistente escribe. Además va sin habilidades ni comandos
 «/» (`--disable-slash-commands`: un pedido que empieza con «/» es sólo texto) y con prohibido escribir la
 configuración de los asistentes en la carpeta (la misma lista que niegan las herramientas de carpeta, con
-`--disallowedTools` y con un archivo de `--settings` en la configuración del puente). Hace falta un Claude Code
+`--disallowedTools` y con un archivo de `--settings` en la configuración del puente, `espejo-permisos-<modo>.json`,
+que además dice qué pregunta en ese modo y apaga el modo automático). Hace falta un Claude Code
 reciente: si el tuyo no tiene alguna de estas opciones, el pedido termina diciéndote que lo actualices
 (`claude update`).
 
@@ -305,13 +307,47 @@ lee (y entonces no puede ocultar sus tokens por su valor exacto, sólo por su fo
 minutos sin poder mandarle a DeBiens lo que hace tu asistente, lo detiene: no tiene caso que trabaje si no lo puedes
 ver ni detener.
 
+## Modelo, esfuerzo, permisos y carpeta (0.3.0)
+
+Lo eliges **en DeBiens** (el engrane de la ventana de Obed, o *Configuración › Obed*), por asistente, y el puente lo
+respeta en cada pedido. La ★ es lo recomendado y lo que vale si no eliges nada.
+
+| Opción | Claude Code | Codex |
+|---|---|---|
+| **Modelo** | ★ El predeterminado de Claude Code, o uno de **su** lista (`--model`). | ★ El que tenga configurado Codex, o uno de **su** lista (`-m`). |
+| **Esfuerzo** | ★ El predeterminado, o `low`, `medium`, `high`, `xhigh`, `max`, sólo los que admite ese modelo (`--effort`). | ★ El predeterminado, o los niveles que anuncia ese modelo (`-c model_reasoning_effort=…`). |
+| **Permisos** | ★ Preguntar cada vez · Automático para lo que sólo lee · Automático para editar archivos en la carpeta · Plan (sólo propone). | ★ Automático para lo que sólo lee (`--sandbox read-only`) · Editar en la carpeta (`--sandbox workspace-write`). «Preguntar cada vez» y «Plan» no existen en `codex exec`. |
+
+**La lista de modelos sale del propio asistente**, nunca del puente: Claude Code la contesta a su saludo
+(`initialize`, sin abrir ninguna conversación ni gastar nada) y Codex con `codex debug models`. De esa respuesta el
+puente sólo toma los modelos (nunca tu cuenta, tu correo ni tu plan) y se la cuenta a DeBiens para que la pantalla la
+ofrezca. Un modelo que no esté en la lista de tu asistente en esta computadora **no se usa**: corre el predeterminado
+y la conversación lo dice. Lo mismo con un esfuerzo que el modelo no admite.
+
+**Los modos de permisos nunca saltan lo que pide permiso.** Ninguno es el modo automático de Claude Code (va apagado:
+`disableAutoMode`), ni «no preguntar», ni «saltar permisos». **Un comando siempre pregunta**, en los cuatro modos (una
+regla `ask` de Bash y PowerShell, que ningún modo salta): «Permitir» un comando en DeBiens sigue pidiendo tu código
+reciente, y el apagado de emergencia de DeBiens los sigue quitando. En «Plan» tu asistente sólo lee y propone: no
+puede salir del plan desde el chat (el puente le contesta que no) ni guardar en la carpeta. Con Codex, «sólo lee» es
+su caja de arena de sólo lectura: no cambia ningún archivo.
+
+**La carpeta.** ★ La recomendada es **`DeBiens/Obed` dentro de tu carpeta de Documentos** (la que dice tu sistema:
+en Windows, la de Windows aunque esté en OneDrive; en Linux, la de `user-dirs.dirs`). Al elegir la carpeta
+(`obed-puente carpeta`, el instalador o *Elegir la carpeta* en DeBiens), el puente te ofrece primero ésa y la crea si
+dices que sí; si no, eliges otra con el selector de tu sistema. `obed-puente carpeta --recomendada` la pone directo.
+Tu asistente trabaja **sólo** ahí: el puente no le abre ninguna otra carpeta. DeBiens sólo ve su nombre (con «~» en
+vez de tu carpeta personal) y si es la recomendada; la elige siempre tu computadora, nunca un enlace ni DeBiens.
+
+Con un DeBiens que todavía no manda opciones, el puente usa la ★ (Claude Code: «Preguntar cada vez»; Codex: «sólo
+lee»).
+
 ## Los comandos
 
 | Comando | Qué hace |
 |---|---|
 | `obed-puente instalar` | Instala o vuelve a configurar (carpeta, botón, asistentes, reglas). `--ensayo` no cambia nada. |
 | `obed-puente conectar` | Conecta esta computadora con tu cuenta (abre el navegador). `--solo-leer` pide sólo lectura. |
-| `obed-puente carpeta` | Cambia la carpeta de trabajo (con el selector de tu sistema). |
+| `obed-puente carpeta` | Cambia la carpeta de trabajo: primero te ofrece la recomendada (`DeBiens/Obed` en Documentos); si no, el selector de tu sistema. `--recomendada` la pone directo. |
 | `obed-puente diagnostico` | Dice cómo está todo, **sin llaves**: es lo que le mandas a soporte. Sí dice a nombre de quién y de qué cuenta es el vínculo. |
 | `obed-puente desvincular` | Desconecta esta computadora (DeBiens la revoca y se borra del llavero). |
 | `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. |

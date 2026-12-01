@@ -209,15 +209,20 @@ class DePuntaAPunta(ConEspejo):
         self.assertEqual(arranque["cwd"], str(self.trabajo))
         argv = arranque["argv"]
         mcp = str(self.conf / "espejo-mcp.json")
-        reglas = str(self.conf / "espejo-reglas.md")
-        permisos = str(self.conf / "espejo-permisos.json")
+        # ★ (0.3.0) Sin opciones de DeBiens: «Preguntar cada vez» (el modo `default` de Claude Code, con reglas `ask`).
+        reglas = str(self.conf / "espejo-reglas-preguntar.md")
+        permisos = str(self.conf / "espejo-permisos-preguntar.json")
         prohibidas = lanzador.reglas_de_configuracion()
         self.assertEqual(argv, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                                "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits", "--restricted",
+                                "--permission-prompt-tool", "stdio", "--permission-mode", "default", "--restricted",
                                 "--disable-slash-commands", "--allowedTools", "mcp__debiens",
                                 "--disallowedTools", *prohibidas, "--mcp-config", mcp, "--strict-mcp-config",
                                 "--settings", permisos, "--tools", "default", "--append-system-prompt-file", reglas])
-        self.assertEqual(json.loads(Path(permisos).read_text()), {"permissions": {"deny": prohibidas}})
+        ajustes = json.loads(Path(permisos).read_text())
+        self.assertEqual(ajustes["permissions"]["deny"], prohibidas)
+        self.assertEqual(ajustes["permissions"]["disableAutoMode"], "disable")
+        self.assertIn("Bash", ajustes["permissions"]["ask"])
+        self.assertIn("Read", ajustes["permissions"]["ask"])
         self.assertEqual(stat.S_IMODE(os.stat(permisos).st_mode), 0o600)
         # Las reglas de Obed viven en la configuración del puente (0600), no en la carpeta que el asistente escribe.
         texto_reglas = Path(reglas).read_text(encoding="utf-8")
@@ -239,7 +244,7 @@ class DePuntaAPunta(ConEspejo):
         # Al salir: la última llamada dice `saliendo`.
         self.assertEqual(self.parar(), 0)
         self.assertTrue(self.db.cuerpos_pedidos[-1]["saliendo"])
-        self.assertEqual(self.db.cuerpos_pedidos[0]["version"], "0.2.0")
+        self.assertEqual(self.db.cuerpos_pedidos[0]["version"], "0.3.0")
         self.assertEqual(self.db.cuerpos_pedidos[0]["asistentes"], ["claude", "codex"])
         self.assertTrue(self.db.cuerpos_pedidos[0]["carpeta"])
 
@@ -429,7 +434,7 @@ class Conversacion(ConEspejo):
         self.assertEqual(arranque["cwd"], str(otra))
         evs = self.db.eventos_de(t3)
         self.assertFalse(evs[0]["sigue"])
-        self.assertEqual(evs[1], {"tipo": "nota", "texto": "Tu asistente empieza sin recordar lo anterior: cambió "
+        self.assertEqual(evs[2], {"tipo": "nota", "texto": "Tu asistente empieza sin recordar lo anterior: cambió "
                                                            "la carpeta."})
 
     def test_si_no_encuentra_la_conversacion_empieza_de_cero(self):
@@ -509,7 +514,9 @@ class Codex(ConEspejo):
         evs = self.db.eventos_de(t1)
         self.assertEqual(evs[0], {"tipo": "inicio", "asistente": "codex", "version": "0.99.0", "modelo": None,
                                   "sigue": False})
-        self.assertEqual(evs[1], {"tipo": "nota", "texto": espejo.CODEX_SIN_PERMISOS})
+        self.assertEqual(evs[1], {"tipo": "nota", "texto": "Con el modelo predeterminado · el esfuerzo "
+                                                           "predeterminado · Automático para lo que sólo lee."})
+        self.assertEqual(evs[2], {"tipo": "nota", "texto": espejo.CODEX_SOLO_LEE})
         pasos = [(e["nombre"], e["descripcion"]) for e in evs if e["tipo"] == "herramienta"]
         self.assertEqual(pasos, [("shell", "Correr: bash -lc ls"), ("apply_patch", "Cambiar archivos: a.txt")])
         self.assertTrue(all(e["ok"] for e in evs if e["tipo"] == "resultado"))
@@ -518,7 +525,8 @@ class Codex(ConEspejo):
                          [[{"texto": "Mirar", "estado": "hecho"}, {"texto": "Escribir", "estado": "pendiente"}]])
         self.assertEqual((fin["estado"], fin["tokens_entrada"], fin["tokens_salida"]), ("terminado", 30, 7))
         a1 = self.registros("arranque")[0]
-        self.assertEqual(a1["argv"], ["exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check", "-C",
+        # ★ (0.3.0) Sin opciones de DeBiens, Codex corre en «sólo lee» (su caja de arena de sólo lectura).
+        self.assertEqual(a1["argv"], ["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check", "-C",
                                       str(self.trabajo), "-"])
         self.assertEqual(a1["entrada"], "hola codex")
         self.assertEqual(a1["env"]["OPENAI_API_KEY"], None)
@@ -529,7 +537,7 @@ class Codex(ConEspejo):
         a2 = self.registros("arranque")[1]
         self.assertEqual(a2["argv"][-3:], ["resume", hilo, "-"])
         self.assertTrue(self.db.eventos_de(t2)[0]["sigue"])
-        self.assertNotIn(espejo.CODEX_SIN_PERMISOS, [e.get("texto") for e in self.db.eventos_de(t2)])
+        self.assertNotIn(espejo.CODEX_SOLO_LEE, [e.get("texto") for e in self.db.eventos_de(t2)])
         self.assertEqual(self.db.errores_espejo, [])
 
     def test_cambiar_de_asistente_empieza_de_cero(self):

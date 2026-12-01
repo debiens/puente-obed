@@ -8,7 +8,7 @@ param([switch]$Ensayo)
 $ErrorActionPreference = 'Continue'
 
 # La VERSION publicada que se instala (una etiqueta del repositorio; nunca lo ultimo de una rama).
-$VERSION = '0.2.0'
+$VERSION = '0.3.0'
 $URL = "https://github.com/debiens/puente-obed/archive/refs/tags/v$VERSION.zip"
 # Para fijar un commit exacto (una etiqueta se puede mover): su numero completo de 40 caracteres. Vacio = la etiqueta.
 $COMMIT = ''

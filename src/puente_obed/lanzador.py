@@ -67,14 +67,19 @@ def escribir_mcp_config(comando: list[str]) -> Path:
     return destino
 
 
-def ruta_reglas() -> Path:
-    return cfgmod.carpeta_config() / "espejo-reglas.md"
+def ruta_reglas(modo: str = "preguntar") -> Path:
+    return cfgmod.carpeta_config() / f"espejo-reglas-{modo}.md"
 
 
-def escribir_reglas(carpeta: str) -> Path:
+def escribir_reglas(carpeta: str, modo: str = "preguntar") -> Path:
     """Las reglas de Obed para el asistente del chat, en la carpeta de configuración del puente (0600) y no en la
-    carpeta de trabajo: el asistente escribe en la carpeta de trabajo sin preguntar, y una regla que él mismo pudiera
-    reescribir no sería una regla. Van con `--append-system-prompt-file`."""
+    carpeta de trabajo: el asistente puede escribir en la carpeta de trabajo, y una regla que él mismo pudiera
+    reescribir no sería una regla. Van con `--append-system-prompt-file`. (0.3.0) Un archivo por modo de permisos
+    (`espejo-reglas-<modo>.md`, con la línea de su modo): dos pedidos a la vez con modos distintos no se pisan."""
+    from puente_obed import opciones as op
+
+    if modo not in op.MODO_CLAUDE:
+        raise ValueError("modo de permisos fuera de la lista")
     carpeta_cfg = cfgmod.asegurar_carpeta_config()
     texto = asistentes.reglas(carpeta).replace(asistentes.INICIO, "").replace(asistentes.FIN, "").strip() + "\n" + (
         "- Te escriben desde la ventana de Obed en DeBiens. Los permisos que pidas los contesta la persona ahí; si te "
@@ -84,8 +89,9 @@ def escribir_reglas(carpeta: str) -> Path:
         "que poder ver entero lo que aprueba. No pongas secretos en un comando; si hace falta uno, dile a la persona "
         "que lo corra ella en su terminal.\n"
         "- No crees ni cambies la configuración de los asistentes en la carpeta (CLAUDE.md, AGENTS.md, .claude/, "
-        ".codex/, .vscode/, .mcp.json, .git/hooks, .git/config…): el puente lo mueve a cuarentena al terminar.\n")
-    destino = carpeta_cfg / "espejo-reglas.md"
+        ".codex/, .vscode/, .mcp.json, .git/hooks, .git/config…): el puente lo mueve a cuarentena al terminar.\n"
+        + op.REGLA_DEL_MODO[modo] + "\n")
+    destino = carpeta_cfg / f"espejo-reglas-{modo}.md"
     cfgmod.escribir_atomico(destino, texto.encode("utf-8"), 0o600)
     return destino
 
@@ -113,20 +119,28 @@ def reglas_de_configuracion() -> list[str]:
     return [f"{herramienta}({p})" for p in unicos for herramienta in ("Edit", "Write")]
 
 
-def escribir_permisos() -> Path:
+def escribir_permisos(modo: str = "preguntar") -> Path:
     """Las mismas reglas en un archivo de `--settings` (0600, en la configuración del puente). En el modo restringido,
     `--settings` sí se aplica. Es la ÚNICA vía para un Claude Code instalado como `.cmd` en Windows: los paréntesis de
-    `Edit(…)` en la línea de órdenes los interpretaría cmd (y `_seguro_en_windows` no lo lanzaría)."""
+    `Edit(…)` en la línea de órdenes los interpretaría cmd (y `_seguro_en_windows` no lo lanzaría).
+    (0.3.0) Uno por modo de permisos (`espejo-permisos-<modo>.json`): además de lo negado, lo que en ese modo PREGUNTA
+    (los comandos, en todos: así ningún modo salta el «Permitir» con código reciente de DeBiens) y el modo automático
+    apagado (`disableAutoMode`: su clasificador aprobaría comandos sin preguntar)."""
+    from puente_obed import opciones as op
+
+    if modo not in op.MODO_CLAUDE:
+        raise ValueError("modo de permisos fuera de la lista")
     carpeta = cfgmod.asegurar_carpeta_config()
-    destino = carpeta / "espejo-permisos.json"
-    datos = {"permissions": {"deny": reglas_de_configuracion()}}
+    destino = carpeta / f"espejo-permisos-{modo}.json"
+    datos = op.ajustes_claude(modo, reglas_de_configuracion())
     cfgmod.escribir_atomico(destino, json.dumps(datos, ensure_ascii=False, indent=2).encode("utf-8"), 0o600)
     return destino
 
 
 def args_claude(exe: str, mcp_config: str | os.PathLike, seguir: str | None = None, *,
                 reglas: str | os.PathLike | None = None, comandos: bool = True,
-                permisos: str | os.PathLike | None = None) -> list[str]:
+                permisos: str | os.PathLike | None = None, modo: str = "preguntar", modelo: str | None = None,
+                esfuerzo: str | None = None) -> list[str]:
     """★ `--restricted`: Claude Code sin modificar, en su modo restringido: no lee los archivos de configuración del
     usuario, del proyecto ni de la carpeta (un `.claude/settings.local.json` con ganchos que un pedido anterior dejara
     en la carpeta no se carga), confina sus herramientas de archivos a la carpeta de trabajo, y escribir configuración,
@@ -134,10 +148,25 @@ def args_claude(exe: str, mcp_config: str | os.PathLike, seguir: str | None = No
     («sin comandos»); con `--tools default`, los tiene, y piden permiso salvo los que Claude Code da por seguros (los
     de sólo leer y los de archivos dentro de la carpeta) (★ «comandos con tu permiso»).
     `--disable-slash-commands`: sin habilidades ni comandos «/» (un pedido que empieza con «/» es texto). Y la
-    configuración de los asistentes en la carpeta, negada: `--disallowedTools` (salvo en un `.cmd`) y `--settings`."""
+    configuración de los asistentes en la carpeta, negada: `--disallowedTools` (salvo en un `.cmd`) y `--settings`.
+    (0.3.0) El modo de permisos que eligió la persona (`opciones.MODO_CLAUDE`: `default`, `acceptEdits` o `plan`; nunca
+    `auto`, `dontAsk` ni `bypassPermissions`), y el modelo y el esfuerzo sólo si vienen (ya leídos contra la lista del
+    propio asistente y la cerrada de esfuerzos: `opciones.de_debiens`)."""
+    from puente_obed import opciones as op
+
+    if modo not in op.MODO_CLAUDE:
+        raise ValueError("modo de permisos fuera de la lista")
+    if modelo is not None and not op.modelo_valido(modelo):
+        raise ValueError("modelo fuera de la lista")
+    if esfuerzo is not None and esfuerzo not in op.ESFUERZOS["claude"]:
+        raise ValueError("esfuerzo fuera de la lista")
     args = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits", "--restricted",
+            "--permission-prompt-tool", "stdio", "--permission-mode", op.MODO_CLAUDE[modo], "--restricted",
             "--disable-slash-commands", "--allowedTools", "mcp__debiens"]
+    if modelo:
+        args += ["--model", modelo]
+    if esfuerzo:
+        args += ["--effort", esfuerzo]
     if not exe.lower().endswith((".cmd", ".bat")):
         args += ["--disallowedTools", *reglas_de_configuracion()]
     args += ["--mcp-config", str(mcp_config), "--strict-mcp-config"]
@@ -152,8 +181,25 @@ def args_claude(exe: str, mcp_config: str | os.PathLike, seguir: str | None = No
     return args
 
 
-def args_codex(exe: str, carpeta: str | os.PathLike, seguir: str | None = None) -> list[str]:
-    args = [exe, "exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check", "-C", str(carpeta)]
+def args_codex(exe: str, carpeta: str | os.PathLike, seguir: str | None = None, *, modo: str = "solo_lee",
+               modelo: str | None = None, esfuerzo: str | None = None) -> list[str]:
+    """(0.3.0) La caja de arena del modo que eligió la persona: «sólo lee» (`read-only`, ★ en Codex) o «editar en la
+    carpeta» (`workspace-write`); nunca `danger-full-access`. El modelo (`-m`) y el esfuerzo (`-c
+    model_reasoning_effort=…`, sin comillas: en un `.cmd` de Windows no se pasan) sólo si vienen, ya leídos contra las
+    listas."""
+    from puente_obed import opciones as op
+
+    if modo not in op.CAJA_CODEX:
+        raise ValueError("modo de permisos fuera de la lista")
+    if modelo is not None and not op.modelo_valido(modelo):
+        raise ValueError("modelo fuera de la lista")
+    if esfuerzo is not None and esfuerzo not in op.ESFUERZOS["codex"]:
+        raise ValueError("esfuerzo fuera de la lista")
+    args = [exe, "exec", "--json", "--sandbox", op.CAJA_CODEX[modo], "--skip-git-repo-check", "-C", str(carpeta)]
+    if modelo:
+        args += ["-m", modelo]
+    if esfuerzo:
+        args += ["-c", f"model_reasoning_effort={esfuerzo}"]
     if seguir:
         args += ["resume", seguir]
     return args + ["-"]  # «-»: el pedido llega por la entrada estándar
