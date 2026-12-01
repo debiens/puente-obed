@@ -54,6 +54,7 @@ class DeBiensFalso:
         self.espejo_rechazo: tuple[int, dict] | None = None  # 409/422 con su JSON
         self.espejo_espera = 0.5                          # cuánto sostiene la espera larga (25 s en el de verdad)
         self.eventos_503 = False                          # los lotes no llegan (un intermediario caído)
+        self.comandos_plataforma: bool | None = None      # el apagado de emergencia (None: un servidor viejo, no va)
         self.pedidos_404 = 0
         self.cuerpos_pedidos: list[dict] = []
         self.entregar: dict[str, list] = {"turnos": [], "decisiones": [], "detener": [], "olvidar": []}
@@ -357,6 +358,8 @@ class _Manejador(BaseHTTPRequestHandler):
                 app.espejo_cond.wait(falta)
             app.entregar["turnos"], app.entregar["detener"], app.entregar["olvidar"] = [], [], []
             app.entregar["decisiones"] = [x for x in app.entregar["decisiones"] if x not in r["decisiones"]]
+        if app.comandos_plataforma is not None:
+            r["comandos_plataforma"] = app.comandos_plataforma
         return self._json(200, r)
 
     def _eventos(self, d: dict, tam: int) -> None:

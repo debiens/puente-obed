@@ -66,6 +66,13 @@ CODEX_SIN_PERMISOS = ("Con Codex no hay botones de permiso: trabaja sin pregunta
 EMPIEZA_DE_CERO = "Tu asistente empieza sin recordar lo anterior: {}."
 CODEX_SIN_COMANDOS = ("Codex corre comandos sin preguntar y esta computadora tiene el chat sin comandos: "
                       "obed-puente comandos si")
+# El apagado de emergencia de DeBiens (`comandos_plataforma` en la respuesta de cada espera larga).
+CODEX_PLATAFORMA = ("DeBiens apagó por ahora los comandos del chat (un apagado de la plataforma): Codex corre comandos "
+                    "sin preguntar, así que no se puede usar desde el chat hasta que los vuelva a encender.")
+PLATAFORMA_APAGO = ("La plataforma apagó los comandos del chat: los pedidos corren sin comandos (y Codex no se usa) hasta "
+                    "que DeBiens los vuelva a encender.")
+PLATAFORMA_ENCENDIO = ("La plataforma volvió a encender los comandos del chat: vale otra vez lo de esta computadora "
+                       "(obed-puente comandos).")
 NO_SE_ENSENA = "el pedido lleva algo que parece una credencial o no se puede enseñar entero"
 FOTO_INCOMPLETA = ("Tu carpeta de trabajo no se pudo revisar entera (tiene más de 100,000 archivos y carpetas o más de 24 "
                    "niveles, o una carpeta que no se deja leer o que cambió mientras se revisaba). Revisé la raíz y .git "
@@ -293,6 +300,8 @@ class Turno:
         self.detenido = False
         self.mensaje_detenido: str | None = None
         self.terminado = False
+        # Los comandos que dejaba la plataforma cuando se aceptó el pedido (`comandos_plataforma`).
+        self.plataforma = True
         self.proc: lz.Proceso | None = None
         self.hilo: threading.Thread | None = None
         self.permisos: set[str] = set()
@@ -425,7 +434,9 @@ class Turno:
 
     def _args(self, prep: dict, seguir: str | None) -> list[str]:
         if self.asistente == "claude":
-            return lz.args_claude(prep["exe"], prep["mcp"], seguir, reglas=prep.get("reglas"), comandos=self.e.comandos,
+            # Con comandos sólo si los deja esta computadora Y la plataforma (al aceptar el pedido y ahora).
+            comandos = self.e.comandos and self.plataforma and self.e.comandos_plataforma
+            return lz.args_claude(prep["exe"], prep["mcp"], seguir, reglas=prep.get("reglas"), comandos=comandos,
                                   permisos=prep.get("permisos"))
         return lz.args_codex(prep["exe"], prep["carpeta"], seguir)
 
@@ -452,7 +463,10 @@ class Turno:
             self._fallar(f"No encontré {nombre} en esta computadora. Instálalo, abre una sesión con tu cuenta en la "
                          f"terminal («{self.asistente}») y vuelve a intentarlo.")
             return None
-        problema = self.e.problema_codex(fresco=True) if self.asistente == "codex" else None
+        problema = None
+        if self.asistente == "codex":
+            problema = (CODEX_PLATAFORMA if not (self.plataforma and self.e.comandos_plataforma)
+                        else self.e.problema_codex(fresco=True))
         if problema:  # otra vez aquí: la configuración pudo cambiar desde que se aceptó el pedido
             self._fallar(problema)
             return None
@@ -714,6 +728,10 @@ class Espejo:
         # ★ «Comandos con tu permiso» (por omisión) o «sin comandos» (`obed-puente espejo --sin-comandos`): sin
         #   comandos, Claude Code corre sin Bash ni WebFetch y Codex no se ofrece (corre los suyos sin preguntar).
         self.comandos = comandos
+        # ★ El apagado de emergencia de DeBiens: `comandos_plataforma` en la respuesta de cada espera. Lo que se le dice a
+        #   DeBiens (`comandos`, `asistentes`) sigue siendo lo de esta computadora; los pedidos que se aceptan con la
+        #   plataforma apagada corren sin comandos (y Codex no).
+        self.comandos_plataforma = True
         self.almacen = almacen
         self.sesion = oauth.Sesion(cfg, almacen)
         self.oc = Ocultador()
@@ -953,6 +971,7 @@ class Espejo:
                 aviso.cancel()
         if estado == 200 and isinstance(d, dict) and d.get("ok") is True:
             self._conectado()
+            self._ver_plataforma(d)  # antes de aceptar los pedidos que vienen en esta misma respuesta
             hubo = self.atender(d)
             return 1.0 if not hubo and time.monotonic() - t0 < 0.5 else 0.0
         if estado == 404:
@@ -966,6 +985,16 @@ class Espejo:
             self._avisar_una_vez("rechazo:" + msg, f"DeBiens: {msg} (vuelvo a intentar en un minuto)")
             return self.espera_rechazo
         return self._sin_red()  # un 5xx o algo que no se entiende: como si no hubiera red
+
+    def _ver_plataforma(self, d: dict) -> None:
+        """Sólo `true`, o que no venga (un servidor viejo), deja mandar a la configuración de esta computadora; `false`
+        (o algo que no sea un booleano: en la duda, apagado) apaga los comandos de los pedidos que se acepten."""
+        encendidos = d.get("comandos_plataforma", True) is True
+        with self.cerrojo:
+            cambio = encendidos != self.comandos_plataforma
+            self.comandos_plataforma = encendidos
+        if cambio:
+            self.avisar(PLATAFORMA_ENCENDIO if encendidos else PLATAFORMA_APAGO)
 
     def _conectado(self) -> None:
         with self.cerrojo:
@@ -1029,6 +1058,7 @@ class Espejo:
             asistente = x.get("asistente") if x.get("asistente") in ASISTENTES else "claude"
             texto = x.get("texto")
             t = Turno(self, tid, x.get("sesion"), asistente, x.get("manera"), texto if isinstance(texto, str) else "")
+            t.plataforma = self.comandos_plataforma
             problema = None
             if not tr.es_uuid(x.get("sesion")):
                 problema = "El pedido llegó sin su chat."
@@ -1038,6 +1068,8 @@ class Espejo:
                 problema = "El pedido llegó vacío."
             elif len(texto) > TOPE_PEDIDO:
                 problema = "El pedido pasa de 8,000 letras."
+            elif asistente == "codex" and not self.comandos_plataforma:
+                problema = CODEX_PLATAFORMA
             elif asistente == "codex" and (problema_codex := self.problema_codex(fresco=True)):
                 problema = problema_codex
             elif len([v for v in self.turnos.values() if not v.cerrado and not v.rechazado]) >= MAX_ACEPTADOS:

@@ -260,6 +260,12 @@ no pregunta: corre los suyos en su caja de arena). `obed-puente comandos no` los
 los apaga sólo esa vez. Por qué se encienden aquí y no en DeBiens: quien se hiciera de tu sesión de DeBiens podría
 pedirle cosas a tu asistente y contestar sus permisos; sin comandos, lo más que alcanza es tu carpeta de trabajo.
 
+**El apagado de la plataforma.** DeBiens puede apagar los comandos del chat para todos, de emergencia. Mientras estén
+apagados, los pedidos corren **sin comandos** aunque aquí los tengas encendidos, y un pedido para Codex se rechaza
+diciendo por qué; la terminal lo dice («La plataforma apagó los comandos del chat»). Lo de esta computadora no
+cambia: cuando DeBiens los vuelve a encender, manda otra vez lo que tengas en `obed-puente comandos`. Encenderlos
+sólo se puede aquí; apagarlos, aquí o desde DeBiens.
+
 **Detener.** El botón *Detener* de DeBiens es como pulsar Esc en la terminal: tu asistente corta lo que hace. Si a
 los 5 segundos no paró, el puente lo cierra junto con todo lo que había lanzado. Lo hecho hasta ahí queda. Y cuando tu
 asistente termina (detenido o no), en macOS y Linux el puente cierra también lo que él haya dejado corriendo (su grupo

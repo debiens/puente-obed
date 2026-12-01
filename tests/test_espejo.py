@@ -1947,6 +1947,49 @@ class SesionesEnlazadas(unittest.TestCase):
                 self.assertEqual(ocultar.valores_de_sesiones([cadena]), [])
 
 
+class ApagadoDeLaPlataforma(ConEspejo):
+    """El apagado de emergencia de DeBiens: con `comandos_plataforma: false`, los pedidos corren sin comandos y Codex no,
+    aunque esta computadora los tenga encendidos; lo que se le dice a DeBiens sigue siendo lo de la computadora."""
+
+    def test_false_apaga_y_true_vuelve(self):
+        self.db.comandos_plataforma = False
+        self.arrancar(comandos=True)
+        t1, _ = self.db.dar_turno("hola", asistente="codex")
+        self.assertEqual(self.db.fin_de(t1)["mensaje"], espejo.CODEX_PLATAFORMA)
+        t2, _ = self.db.dar_turno("hola")
+        self.assertEqual(self.db.fin_de(t2)["estado"], "terminado")
+        arranques = self.registros("arranque")
+        self.assertEqual([r["modo"] for r in arranques], ["claude"])  # Codex no se lanzó
+        self.assertNotIn("--tools", arranques[0]["argv"])  # Claude, con los argumentos de sin comandos
+        self.assertIn("--restricted", arranques[0]["argv"])
+        self.assertIn(espejo.PLATAFORMA_APAGO, self.lineas)
+        self.assertTrue(espejo.PLATAFORMA_APAGO.startswith("La plataforma apagó los comandos del chat"))
+        cuerpo = self.db.cuerpos_pedidos[-1]
+        self.assertIs(cuerpo["comandos"], True)  # lo de la computadora (el servidor ya lo ajusta)
+        self.assertIn("codex", cuerpo["asistentes"])
+        # La plataforma los vuelve a encender: manda otra vez lo de la computadora.
+        self.db.comandos_plataforma = True
+        esperar(lambda: espejo.PLATAFORMA_ENCENDIO in self.lineas)
+        t3, _ = self.db.dar_turno("hola")
+        self.db.fin_de(t3)
+        argv = self.registros("arranque")[-1]["argv"]
+        self.assertEqual(argv[argv.index("--tools") + 1], "default")
+
+    def test_un_servidor_viejo_no_lo_manda(self):
+        self.arrancar(comandos=True)
+        t1, _ = self.db.dar_turno("hola")
+        self.db.fin_de(t1)
+        self.assertIn("--tools", self.registros("arranque")[0]["argv"])
+        self.assertNotIn(espejo.PLATAFORMA_APAGO, self.lineas)
+
+    def test_algo_que_no_es_booleano_apaga(self):
+        e = espejo.Espejo(self.cfg, self.alm, avisar=self.lineas.append)
+        e._ver_plataforma({"ok": True, "comandos_plataforma": "false"})
+        self.assertFalse(e.comandos_plataforma)
+        e._ver_plataforma({"ok": True})
+        self.assertTrue(e.comandos_plataforma)
+
+
 def _muerto(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat") as f:
