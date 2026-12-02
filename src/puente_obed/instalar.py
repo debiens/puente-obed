@@ -32,29 +32,39 @@ def _paso(texto: str) -> None:
     print(f"· {texto}")
 
 
-def cerrar_chat_viejo(*, ensayo: bool = False, esperar: float = 45.0) -> tuple[bool, str | None]:
-    """Si hay un chat de Obed abierto con OTRA versión (o sin decir cuál: uno de antes de la 0.3.2), lo cierra.
-    Devuelve (había uno que se cerró o se cerraría, un pendiente si no se cerró a tiempo)."""
+def cerrar_chat_viejo(*, ensayo: bool = False, esperar: float = 45.0) -> tuple[bool, bool, str | None]:
+    """Si hay un chat de Obed abierto con OTRA versión (o sin decir cuál: uno de antes de la 0.3.2), lo cierra (si no,
+    seguiría corriendo el código de antes). Devuelve (se reabre al final, se reabre SIN comandos, un pendiente).
+    (Revisión) Se reabre IGUAL que estaba: uno de la terminal no pasa a segundo plano (se pide abrirlo allá otra vez);
+    uno sin comandos no los gana; uno de antes de la 0.3.2, que no anota cómo se abrió, se reabre sin comandos."""
     from puente_obed import espejo
 
-    v = espejo.version_del_chat()
-    if v is None or v == VERSION:
-        return False, None
+    i = espejo.info_del_chat()
+    if i is None or i["version"] == VERSION:
+        return False, False, None
+    terminal = i["fondo"] is False
+    sin_comandos = bool(i["sin_comandos"]) if i["fondo"] is True else True
     if ensayo:
-        _paso("Se cerraría el chat de Obed que está abierto con la versión de antes, y se volvería a abrir al final.")
-        return True, None
-    _paso("Cierro el chat de Obed que estaba abierto con la versión de antes (se vuelve a abrir al final)…")
+        _paso("Se cerraría el chat de Obed que está abierto con la versión de antes"
+              + (" (en una terminal: lo vuelves a abrir allá)." if terminal else ", y se volvería a abrir al final."))
+        return not terminal, sin_comandos, None
+    _paso("Cierro el chat de Obed que estaba abierto con la versión de antes"
+          + (" (estaba en una terminal: vuelve a abrirlo allá)…" if terminal else " (se vuelve a abrir al final)…"))
     espejo.pedir_que_pare()
-    if espejo.esperar_que_cierre(esperar):
-        return True, None
-    return True, ("El chat de Obed de antes no se cerró a tiempo: ciérralo con «obed-puente espejo --parar» y ábrelo "
-                  "otra vez desde DeBiens («Abrir el chat en tu computadora»).")
+    if not espejo.esperar_que_cierre(esperar):
+        return False, False, ("El chat de Obed de antes no se cerró a tiempo: ciérralo con «obed-puente espejo --parar» "
+                              "y ábrelo otra vez desde DeBiens («Abrir el chat en tu computadora»).")
+    if terminal:
+        return False, False, "Volver a abrir el chat de Obed en tu terminal: «obed-puente espejo»."
+    return True, sin_comandos, None
 
 
 def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str | None = None,
-             archivo: bool = False, sin_preguntas: bool = False, reabrir_chat: bool = False) -> int:
-    """`reabrir_chat`: el instalador de doble clic ya cerró el chat de Obed para poder reemplazar el puente (en Windows
-    un programa abierto no se deja reemplazar); al terminar se vuelve a abrir, ya con esta versión."""
+             archivo: bool = False, sin_preguntas: bool = False, reabrir_chat: bool = False,
+             chat_sin_comandos: bool = False) -> int:
+    """`reabrir_chat`: el instalador de doble clic ya cerró el chat de Obed (uno en segundo plano) para poder reemplazar
+    el puente (en Windows un programa abierto no se deja reemplazar); al terminar se vuelve a abrir, ya con esta versión.
+    `chat_sin_comandos`: se había abierto sin comandos (se reabre igual)."""
     print(f"Puente de Obed {VERSION} · {cfgmod.sistema()} · Python {sys.version.split()[0]}"
           + (" · MODO ENSAYO: no se escribe nada" if ensayo else ""))
     pendientes: list[str] = []
@@ -80,10 +90,11 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
                           "Obed») y córrelo: el que tienes en Descargas es viejo.")
 
     # 0b · El chat de Obed abierto con la versión de antes se cierra (y se vuelve a abrir al final).
-    cerrado, problema = cerrar_chat_viejo(ensayo=ensayo)
+    reabrir_cerrado, sin_comandos, problema = cerrar_chat_viejo(ensayo=ensayo)
     if problema:
         pendientes.append(problema)
-    reabrir = reabrir_chat or cerrado
+    reabrir = reabrir_chat or reabrir_cerrado
+    sin_comandos = (sin_comandos and reabrir_cerrado) or (reabrir_chat and chat_sin_comandos)
 
     # 1 · La carpeta de trabajo
     raiz = None
@@ -187,8 +198,15 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
 
     # 7 · (0.3.2) El chat de Obed que se cerró para actualizar se vuelve a abrir, ya con esta versión.
     if reabrir and not ensayo:
-        if conectado and cfg.carpeta and _abrir_chat_en_fondo():
-            _paso(f"El chat de Obed quedó abierto otra vez en esta computadora, con la versión {VERSION}.")
+        lanzar = None
+        if sin_comandos:
+            from puente_obed import espejo
+
+            def lanzar(c, **_):
+                return espejo.lanzar_en_fondo(c, sin_comandos=True)
+        if conectado and cfg.carpeta and _abrir_chat_en_fondo(lanzar):
+            _paso(f"El chat de Obed quedó abierto otra vez en esta computadora, con la versión {VERSION}"
+                  + (", sin comandos (como estaba, o porque el de antes no decía si los tenía)." if sin_comandos else "."))
         else:
             pendientes.append("Abrir el chat de Obed: en DeBiens, ventana de Obed, «Abrir el chat en tu computadora» "
                               "(o «obed-puente espejo» en una terminal).")
@@ -223,17 +241,23 @@ def actualizar(*, ensayo: bool = False, version: str | None = None) -> int:
         return 0
     from puente_obed import espejo
 
-    abierto = espejo.chat_abierto()
-    if abierto:
-        print("Cierro el chat de Obed para actualizar (se vuelve a abrir al terminar)…")
+    # (Revisión) Se reabre IGUAL que estaba: uno de la terminal no pasa a segundo plano; uno sin comandos no los gana;
+    # de uno de antes de la 0.3.2 (no anota cómo se abrió), sin comandos.
+    i = espejo.info_del_chat()
+    reabrir = i is not None and i["fondo"] is not False
+    sin_comandos = i is not None and (bool(i["sin_comandos"]) if i["fondo"] is True else True)
+    if i is not None:
+        print("Cierro el chat de Obed para actualizar" + (" (se vuelve a abrir al terminar)…" if reabrir else
+                                                          " (estaba en una terminal: vuelve a abrirlo allá)…"))
         espejo.pedir_que_pare()
         espejo.esperar_que_cierre()
     r = subprocess.run(orden)
     if r.returncode != 0:
         print("No se pudo instalar. Vuelve a intentarlo o corre el instalador de tu sistema"
               + (" (en Windows, cierra antes tu asistente: Claude Code, Codex…)." if sys.platform == "win32" else "."))
-        if abierto and _abrir_chat_en_fondo():  # se queda la versión de antes, pero con su chat abierto como estaba
+        if reabrir and espejo.lanzar_en_fondo(asistentes.comando_puente(), sin_comandos=sin_comandos):
             print("El chat de Obed quedó abierto otra vez, con la versión de antes.")
         return 1
     nuevo = asistentes.comando_puente()
-    return subprocess.run([*nuevo, "instalar", "--sin-preguntas", *(["--reabrir-chat"] if abierto else [])]).returncode
+    extra = (["--reabrir-chat", *(["--chat-sin-comandos"] if sin_comandos else [])] if reabrir else [])
+    return subprocess.run([*nuevo, "instalar", "--sin-preguntas", *extra]).returncode

@@ -150,15 +150,16 @@ class ElCandadoDeRenovar(ConCarpeta):
 
 class ConexionAMedias(EstadoDelVinculo):
     def test_otra_pulsacion_la_cancela(self):
-        """Una conexión espera al navegador (que nunca devuelve la aprobación): la marca la cancela en menos de un
-        segundo, sin esperar los 10 minutos."""
+        """Una conexión DEL BOTÓN espera al navegador (que nunca devuelve la aprobación): la marca la cancela en menos de
+        un segundo, sin esperar los 10 minutos, y sin guardar nada."""
         res = {}
 
         def esperar():
             try:
-                oauth.conectar(self.cfg, self.alm, abrir_navegador=lambda u: True, avisar=lambda t: None, tiempo=30)
+                oauth.conectar(self.cfg, self.alm, abrir_navegador=lambda u: True, avisar=lambda t: None, tiempo=30,
+                               cancelable=True)
             except oauth.ErrorVinculo as e:
-                res["e"] = str(e)
+                res["e"] = e
 
         h = threading.Thread(target=esperar)
         h.start()
@@ -168,17 +169,27 @@ class ConexionAMedias(EstadoDelVinculo):
         h.join(5)
         self.assertFalse(h.is_alive())
         self.assertLess(time.monotonic() - t0, 2)
-        self.assertIn("Se canceló", res["e"])
+        self.assertIsInstance(res["e"], oauth.Cancelada)
         self.assertFalse(oauth.marca_cancelar().exists())
         self.assertIsNone(self.alm.leer(self.db.origen))
 
+    def test_la_de_la_terminal_no_mira_la_marca(self):
+        """(Revisión) `obed-puente conectar` y la del instalador no son del botón: la marca no las cancela ni la borran."""
+        oauth.pedir_cancelar()
+        with self.assertRaisesRegex(oauth.ErrorVinculo, "navegador"):
+            oauth.conectar(self.cfg, self.alm, abrir_navegador=lambda u: True, avisar=lambda t: None, tiempo=0.8)
+        self.assertTrue(oauth.marca_cancelar().exists())
+
     def test_una_marca_vieja_no_cancela_la_siguiente(self):
         oauth.pedir_cancelar()  # quedó de una que ya no está
-        self.assertTrue(self.conectar()["access_token"].startswith("dbo_"))
+        cred = oauth.conectar(self.cfg, self.alm, abrir_navegador=self.db.navegador, avisar=lambda t: None, tiempo=10,
+                              cancelable=True)
+        self.assertTrue(cred["access_token"].startswith("dbo_"))
 
     def test_se_vence_a_su_tiempo(self):
         with self.assertRaisesRegex(oauth.ErrorVinculo, "navegador"):
-            oauth.conectar(self.cfg, self.alm, abrir_navegador=lambda u: True, avisar=lambda t: None, tiempo=0.6)
+            oauth.conectar(self.cfg, self.alm, abrir_navegador=lambda u: True, avisar=lambda t: None, tiempo=0.6,
+                           cancelable=True)
 
 
 class ElBoton(ConCarpeta):
@@ -195,8 +206,8 @@ class ElBoton(ConCarpeta):
     def confirmar(self, respuesta=True):
         return lambda t, x: self.preguntas.append(x) or respuesta
 
-    def lanzar(self, c):
-        self.lanzados.append(c)
+    def lanzar(self, c, **k):
+        self.lanzados.append((c, k))
         return True
 
     def test_conectar_cancela_la_de_antes_y_sigue(self):
@@ -221,17 +232,55 @@ class ElBoton(ConCarpeta):
         h.join(5)
         self.assertEqual(r, 0)
         con.assert_called_once()
+        self.assertTrue(con.call_args.kwargs.get("cancelable"))
         ev.assert_not_called()  # «Conectar» siempre conecta de nuevo: no pregunta si lo de antes sirve
         self.assertIn("a medias", self.preguntas[0])
         self.assertIn("¿Conectar esta computadora", self.preguntas[1])
         self.assertEqual(len(self.lanzados), 1)
+
+    def test_la_cancelada_no_deja_trabado_el_boton(self):
+        """(Revisión, MEDIO-3) De punta a punta: la conexión de antes espera al navegador; otra pulsación la cancela y
+        conecta. La cancelada no pone ningún aviso con el candado tomado (antes, un aviso sin cerrar trababa el botón)."""
+        db = DeBiensFalso()
+        alm = AlmacenMemoria()
+        try:
+            cfg = cfgmod.leer_config()
+            cfg.servidor = db.origen
+            cfgmod.guardar_config(cfg)
+            res, avisos_a = {}, []
+            bloqueo = threading.Event()
+
+            def a():
+                def avisar_a(t, x):  # un aviso que nadie cierra
+                    avisos_a.append(x)
+                    bloqueo.wait(10)
+                res["a"] = acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: True, avisar=avisar_a,
+                                              abrir_navegador=lambda u: True, lanzar_chat=self.lanzar)
+
+            with mock.patch.object(llavero, "almacen_de", return_value=alm), contextlib.redirect_stderr(io.StringIO()):
+                h = threading.Thread(target=a)
+                h.start()
+                limite = time.monotonic() + 5
+                while time.monotonic() < limite and not espejo_abierto_boton():
+                    time.sleep(0.05)
+                time.sleep(0.5)
+                r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=self.confirmar(), avisar=self.avisar,
+                                       abrir_navegador=db.navegador, lanzar_chat=self.lanzar, espera_cancelar=5)
+                bloqueo.set()
+                h.join(5)
+            self.assertEqual(r, 0)
+            self.assertEqual(res["a"], acciones.CANCELADA)
+            self.assertEqual(avisos_a, [])
+            self.assertTrue(alm.leer(db.origen)["access_token"].startswith("dbo_"))
+        finally:
+            db.cerrar()
 
     def test_abrir_el_chat_con_el_vinculo_perdido_vuelve_a_conectar(self):
         for estado in (acciones.VINCULO_PERDIDO, acciones.SIN_VINCULO):
             self.preguntas.clear()
             self.lanzados.clear()
             with self.subTest(estado=estado), \
-                    mock.patch.object(acciones, "estado_del_vinculo", return_value=(estado, None, "Ya no sirve.")), \
+                    mock.patch.object(acciones, "estado_del_vinculo", return_value=(estado, None, "Ya no sirve.")) as ev, \
                     mock.patch.object(acciones, "cmd_conectar", return_value=(0, "Listo.")) as con:
                 r = acciones.cmd_abrir("debiens-puente://espejo", confirmar=self.confirmar(), avisar=self.avisar,
                                        lanzar_chat=self.lanzar)
@@ -241,6 +290,7 @@ class ElBoton(ConCarpeta):
                 self.assertIn("¿Volver a conectar esta computadora", self.preguntas[0])
                 self.assertIn("https://app.debiens.com.mx", self.preguntas[0])
                 self.assertEqual(len(self.lanzados), 1)
+                self.assertIs(ev.call_args.kwargs.get("preguntar_a_debiens"), False)  # antes del «Sí», sólo lo local
         # Si la persona dice que no: ni se conecta ni se abre nada.
         with mock.patch.object(acciones, "estado_del_vinculo", return_value=(acciones.VINCULO_PERDIDO, None, "x")), \
                 mock.patch.object(acciones, "cmd_conectar") as con:
@@ -249,6 +299,36 @@ class ElBoton(ConCarpeta):
                                    lanzar_chat=self.lanzar)
             self.assertEqual((r, self.lanzados), (1, []))
             con.assert_not_called()
+
+    def test_debiens_se_pregunta_solo_despues_del_si(self):
+        """(Revisión, MEDIO-1) Una página dispara «espejo»: antes del «Sí» no se sale a la red ni se renueva nada; si
+        DeBiens rechaza el vínculo después del «Sí», la segunda pregunta es volver a conectar."""
+        db = DeBiensFalso()
+        alm = AlmacenMemoria()
+        try:
+            cfg = cfgmod.leer_config()
+            cfg.servidor = db.origen
+            cfgmod.guardar_config(cfg)
+            oauth.conectar(cfg, alm, abrir_navegador=db.navegador, avisar=lambda t: None, tiempo=10)
+            c = alm.leer(db.origen)
+            alm.guardar(db.origen, {**c, "access_expira": 0})  # vencido: preguntar a DeBiens lo renovaría
+            antes = db.renovaciones_hechas
+            with mock.patch.object(llavero, "almacen_de", return_value=alm):
+                r = acciones.cmd_abrir("debiens-puente://espejo", confirmar=self.confirmar(False), avisar=self.avisar,
+                                       lanzar_chat=self.lanzar)
+                self.assertEqual(r, 1)
+                self.assertEqual(db.renovaciones_hechas, antes)  # con el «No», nada salió a la red
+                db.revocada = True
+                self.preguntas.clear()
+                with mock.patch.object(acciones, "cmd_conectar", return_value=(0, "Listo.")) as con:
+                    r = acciones.cmd_abrir("debiens-puente://espejo", confirmar=self.confirmar(), avisar=self.avisar,
+                                           lanzar_chat=self.lanzar)
+            self.assertEqual(r, 0)
+            self.assertIn("¿Abrir el chat", self.preguntas[0])
+            self.assertIn("¿Volver a conectar", self.preguntas[1])
+            con.assert_called_once()
+        finally:
+            db.cerrar()
 
     def test_abrir_el_chat_suspendido_o_sin_saber(self):
         with mock.patch.object(acciones, "estado_del_vinculo", return_value=(acciones.VINCULO_SUSPENDIDO, None,
@@ -262,12 +342,35 @@ class ElBoton(ConCarpeta):
                                    lanzar_chat=self.lanzar)
         self.assertEqual((r, len(self.lanzados)), (0, 1))
 
+    def test_no_poder_dejar_la_marca_no_tumba_el_boton(self):
+        """(Revisión, I2) `conectar.cancelar` es una carpeta (o no se puede escribir): se dice, sin caerse."""
+        (Path(self.tmp.name) / "conectar.cancelar").mkdir()
+        with Candado(Path(self.tmp.name) / "abrir.lock"):
+            r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=self.confirmar(), avisar=self.avisar,
+                                   espera_cancelar=0.2)
+        self.assertEqual(r, 3)
+        self.assertIn("no deja escribir", self.avisos[-1])
+
+
+def espejo_abierto_boton() -> bool:
+    """¿Alguien tiene el candado del botón?"""
+    from puente_obed.candado import CandadoOcupado
+
+    try:
+        c = Candado(cfgmod.asegurar_carpeta_config() / "abrir.lock", esperar=False)
+        c.__enter__()
+    except CandadoOcupado:
+        return True
+    c.__exit__(None, None, None)
+    return False
+
 
 class ChatAbierto:
-    """Hace de un chat de Obed abierto: toma su candado, escribe (o no) su versión y se cierra al ver la marca."""
+    """Hace de un chat de Obed abierto: toma su candado, escribe (o no) su estado y se cierra al ver la marca."""
 
-    def __init__(self, version: str | None):
+    def __init__(self, version: str | None, **extra):
         self.version = version
+        self.extra = extra
         self.listo = threading.Event()
         self.cerro = threading.Event()
         self.h = threading.Thread(target=self._correr, daemon=True)
@@ -277,7 +380,8 @@ class ChatAbierto:
     def _correr(self):
         with Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock"):
             if self.version is not None:
-                cfgmod.escribir_atomico(espejo.ruta_estado_chat(), json.dumps({"version": self.version}).encode())
+                cfgmod.escribir_atomico(espejo.ruta_estado_chat(),
+                                        json.dumps({"version": self.version, **self.extra}).encode())
             self.listo.set()
             limite = time.monotonic() + 10
             while time.monotonic() < limite and not espejo.marca_parar().exists():
@@ -291,21 +395,42 @@ class ChatAbierto:
 
 
 class ElChatViejo(ConCarpeta):
-    def test_uno_de_otra_version_se_cierra_y_se_abre_este(self):
-        for vieja in ("0.3.1", None):  # None: uno de antes de la 0.3.2, que no dice su versión
-            with self.subTest(vieja=vieja):
-                chat = ChatAbierto(vieja)
+    def lanzador(self):
+        lanzados = []
+        return lanzados, (lambda c, **k: lanzados.append(k) or True)
+
+    def test_uno_de_otra_version_se_cierra_y_se_abre_igual(self):
+        """En segundo plano se reabre igual (sin comandos si así estaba); uno de antes de la 0.3.2, que no dice cómo se
+        abrió, se reabre sin comandos (revisión, MEDIO-2: nunca los gana)."""
+        casos = [("0.3.1", {"fondo": True, "sin_comandos": False}, {}),
+                 ("0.3.1", {"fondo": True, "sin_comandos": True}, {"sin_comandos": True}),
+                 ("0.3.1", {}, {"sin_comandos": True}),
+                 (None, {}, {"sin_comandos": True})]
+        for vieja, extra, esperado in casos:
+            with self.subTest(vieja=vieja, extra=extra):
+                chat = ChatAbierto(vieja, **extra)
                 self.assertEqual(espejo.version_del_chat(), vieja or "")
-                lanzados = []
-                self.assertTrue(acciones._abrir_chat_en_fondo(lambda c: lanzados.append(c) or True))
+                lanzados, lanzar = self.lanzador()
+                self.assertTrue(acciones._abrir_chat_en_fondo(lanzar))
                 self.assertTrue(chat.cerro.is_set())
-                self.assertEqual(len(lanzados), 1)
+                self.assertEqual(lanzados, [esperado])
                 self.assertIsNone(espejo.version_del_chat())
 
+    def test_uno_de_la_terminal_no_pasa_a_segundo_plano(self):
+        chat = ChatAbierto("0.3.1", fondo=False, sin_comandos=True)
+        lanzados, lanzar = self.lanzador()
+        abierto, nota = acciones.abrir_chat_en_fondo(lanzar)
+        self.assertFalse(abierto)
+        self.assertIn("en una terminal", nota)
+        self.assertEqual(lanzados, [])
+        self.assertFalse(chat.cerro.is_set())
+        espejo.pedir_que_pare()
+        self.assertTrue(espejo.esperar_que_cierre(5))
+
     def test_uno_de_esta_version_se_queda(self):
-        chat = ChatAbierto(VERSION)
-        lanzados = []
-        self.assertTrue(acciones._abrir_chat_en_fondo(lambda c: lanzados.append(c) or True))
+        chat = ChatAbierto(VERSION, fondo=True)
+        lanzados, lanzar = self.lanzador()
+        self.assertTrue(acciones._abrir_chat_en_fondo(lanzar))
         self.assertEqual(lanzados, [])
         self.assertFalse(chat.cerro.is_set())
         espejo.pedir_que_pare()
@@ -313,25 +438,38 @@ class ElChatViejo(ConCarpeta):
 
     def test_uno_que_no_se_cierra_no_se_duplica(self):
         with Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock"):
-            lanzados = []
-            self.assertFalse(acciones._abrir_chat_en_fondo(lambda c: lanzados.append(c) or True, esperar_cierre=0.3))
+            lanzados, lanzar = self.lanzador()
+            self.assertFalse(acciones._abrir_chat_en_fondo(lanzar, esperar_cierre=0.3))
             self.assertEqual(lanzados, [])
 
-    def test_el_chat_anota_su_version_y_avisa_si_pierde_el_vinculo(self):
+    def test_un_estado_plantado_no_tumba_nada(self):
+        """(Revisión, I1) Un `espejo-estado.json` con miles de «[» se lee como «no se sabe», sin caerse."""
+        with Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock"):
+            cfgmod.escribir_atomico(espejo.ruta_estado_chat(), b"[" * 9999)
+            self.assertEqual(espejo.info_del_chat(), {"version": "", "fondo": None, "sin_comandos": None})
+
+    def test_el_chat_anota_como_se_abrio_y_avisa_si_pierde_el_vinculo(self):
         """Un chat que arranca con el vínculo marcado como perdido no se queda intentando: lo dice (en segundo plano,
-        con una ventana) ya suelto su candado, y no deja su versión anotada."""
+        con una ventana) ya suelto su candado, y no deja su estado anotado."""
         alm = AlmacenMemoria()
         cfg = cfgmod.Config(servidor="https://app.debiens.com.mx")
         alm.guardar(cfg.origen, {"client_id": "c" * 20, "refresh_token": "dbr_" + "a" * 64,
                                  "access_token": "dbo_" + "b" * 64, "access_expira": time.time() + 3600,
                                  "perdido": True})
-        avisos, ventanas = [], []
+        avisos, ventanas, anotado = [], [], []
 
         def ventana(m):
             ventanas.append((m, espejo.chat_abierto()))
 
-        codigo = espejo.correr_espejo(cfg, alm, avisar=avisos.append, al_perder_el_vinculo=ventana)
+        def leer_alm(origen):
+            anotado.append(espejo.info_del_chat())
+            return AlmacenMemoria.leer(alm, origen)
+
+        alm.leer = leer_alm
+        codigo = espejo.correr_espejo(cfg, alm, avisar=avisos.append, al_perder_el_vinculo=ventana, en_fondo=True,
+                                      sin_comandos=True)
         self.assertEqual(codigo, 1)
+        self.assertEqual(anotado, [{"version": VERSION, "fondo": True, "sin_comandos": True}])
         self.assertEqual(len(ventanas), 1)
         self.assertIn("ya no sirve", ventanas[0][0])
         self.assertFalse(ventanas[0][1])  # el candado ya estaba suelto
@@ -404,13 +542,32 @@ class Instalador(ConCarpeta):
         self.assertIn("Abrir el chat de Obed", texto)
 
     def test_cierra_el_chat_de_la_version_de_antes(self):
-        chat = ChatAbierto("0.3.0")
+        """Uno en segundo plano de otra versión: se cierra y se reabre; uno de antes de la 0.3.2 (no dice cómo se abrió),
+        sin comandos; uno de la terminal se cierra (corría el código viejo) y se pide abrirlo allá (revisión, MEDIO-2)."""
+        lanzados = []
+        casos = [({"fondo": True, "sin_comandos": False}, [{}], ""),
+                 ({}, [{"sin_comandos": True}], ""),
+                 ({"fondo": False}, [], "Volver a abrir el chat de Obed en tu terminal")]
+        for extra, esperado, pendiente in casos:
+            with self.subTest(extra=extra):
+                lanzados.clear()
+                chat = ChatAbierto("0.3.0", **extra)
+                with mock.patch.object(instalar, "estado_del_vinculo", return_value=(acciones.VINCULO_VALE, None, "")), \
+                        mock.patch.object(espejo, "lanzar_en_fondo", side_effect=lambda c, **k: lanzados.append(k) or True):
+                    _, texto = self.correr(sin_preguntas=True)
+                self.assertTrue(chat.cerro.is_set())
+                self.assertIn("Cierro el chat de Obed", texto)
+                self.assertEqual(lanzados, esperado)
+                if pendiente:
+                    self.assertIn(pendiente, texto)
+
+    def test_reabre_sin_comandos_si_asi_estaba(self):
+        lanzados = []
         with mock.patch.object(instalar, "estado_del_vinculo", return_value=(acciones.VINCULO_VALE, None, "")), \
-                mock.patch.object(instalar, "_abrir_chat_en_fondo", return_value=True) as ab:
-            _, texto = self.correr(sin_preguntas=True)
-        self.assertTrue(chat.cerro.is_set())
-        self.assertIn("Cierro el chat de Obed", texto)
-        ab.assert_called_once()
+                mock.patch.object(espejo, "lanzar_en_fondo", side_effect=lambda c, **k: lanzados.append(k) or True):
+            self.correr(sin_preguntas=True, reabrir_chat=True, chat_sin_comandos=True)
+            self.correr(sin_preguntas=True, reabrir_chat=True)
+        self.assertEqual(lanzados, [{"sin_comandos": True}, {}])
 
     def test_avisa_si_el_instalador_es_viejo(self):
         with mock.patch.object(instalar, "version_ofrecida", return_value="9.9.9"), \

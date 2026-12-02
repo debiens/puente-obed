@@ -55,17 +55,28 @@ fi
 
 # 2 · Si el chat de Obed está abierto, se cierra ANTES de reemplazar el puente (si no, seguiría corriendo el de antes)
 #     y el puente nuevo lo vuelve a abrir al final. Lo cierra el puente que ya estaba (desde la 0.3.0 sabe hacerlo).
+#     Se reabre IGUAL que estaba: sólo uno en segundo plano (el del botón de DeBiens), y sin comandos si así estaba;
+#     uno abierto en una terminal se vuelve a abrir allá.
 REABRIR=""
+CERRADO=""
 VIEJO=""
 command -v uv >/dev/null 2>&1 && VIEJO="$(uv tool dir --bin 2>/dev/null)/obed-puente"
 if [ -n "$VIEJO" ] && [ -x "$VIEJO" ]; then
   if [ -n "$ENSAYO" ]; then
     paso "(ensayo) si el chat de Obed está abierto, se cerraría para actualizar y se volvería a abrir al final"
-  elif "$VIEJO" espejo --parar 2>/dev/null | grep -q "se cierra"; then
-    REABRIR="--reabrir-chat"
-    paso "Cerrando el chat de Obed para actualizar (se vuelve a abrir al final)…"
-    i=0
-    while [ "$i" -lt 45 ] && pgrep -u "$(id -u)" -f "obed-puente.* espejo" >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+  else
+    LINEA="$(ps -U "$(id -u)" -o args= 2>/dev/null | grep -E 'obed-puente[^ ]* espejo' | grep -v -e '--parar' | head -n 1)"
+    if "$VIEJO" espejo --parar 2>/dev/null | grep -q "se cierra"; then
+      case "$LINEA" in
+        *--fondo*--sin-comandos*|*--sin-comandos*--fondo*) REABRIR="--reabrir-chat --chat-sin-comandos" ;;
+        *--fondo*) REABRIR="--reabrir-chat" ;;
+        "") CERRADO="desde DeBiens («Abrir el chat en tu computadora»)" ;;
+        *) CERRADO="en tu terminal («obed-puente espejo»)" ;;
+      esac
+      paso "Cerrando el chat de Obed para actualizar…"
+      i=0
+      while [ "$i" -lt 45 ] && pgrep -u "$(id -u)" -f "obed-puente.* espejo" >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+    fi
   fi
 fi
 
@@ -88,6 +99,7 @@ BIN=""
 command -v uv >/dev/null 2>&1 && BIN="$(uv tool dir --bin 2>/dev/null)"
 if [ -n "$BIN" ] && [ -x "$BIN/obed-puente" ]; then
   "$BIN/obed-puente" instalar $ENSAYO $REABRIR
+  [ -n "$CERRADO" ] && amarillo "El chat de Obed se cerró para actualizar: vuelve a abrirlo $CERRADO."
 elif [ -n "$ENSAYO" ]; then
   paso "(ensayo) luego correría: obed-puente instalar"
 else

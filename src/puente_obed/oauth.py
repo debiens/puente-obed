@@ -40,6 +40,10 @@ class VinculoPerdido(ErrorVinculo):
     pass
 
 
+class Cancelada(ErrorVinculo):
+    """(0.3.2) Otra pulsación del botón canceló esta conexión para empezar otra: no hay nada que avisar."""
+
+
 @dataclass
 class Metadatos:
     origen: str
@@ -230,11 +234,14 @@ def _quitar_marca_cancelar() -> bool:
 
 def conectar(cfg: cfgmod.Config, almacen: Almacen, *, abrir_navegador: Callable[[str], object],
              avisar: Callable[[str], object] = print, solo_leer: bool = False, tiempo: float = 600.0,
-             nombre: str | None = None) -> dict:
-    """El flujo entero. Devuelve la credencial nueva (ya guardada). `abrir_navegador` se inyecta (pruebas)."""
+             nombre: str | None = None, cancelable: bool = False) -> dict:
+    """El flujo entero. Devuelve la credencial nueva (ya guardada). `abrir_navegador` se inyecta (pruebas).
+    (0.3.2) `cancelable`: sólo la conexión del BOTÓN (la que tiene su candado) mira la marca de cancelar; una de la
+    terminal o del instalador no la mira ni la borra (la marca es para la del botón)."""
     almacen.comprobar()
     origen = cfg.origen
-    _quitar_marca_cancelar()  # una que quedó de antes (de una conexión que ya no está) no cancela ésta
+    if cancelable:
+        _quitar_marca_cancelar()  # una que quedó de antes (de una conexión que ya no está) no cancela ésta
     meta = descubrir(origen)
     vuelta = _Vuelta()
     hilo = threading.Thread(target=vuelta.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
@@ -255,8 +262,8 @@ def conectar(cfg: cfgmod.Config, almacen: Almacen, *, abrir_navegador: Callable[
         # ésta (la marca) en vez de toparse con «ya hay una conexión en curso» hasta 10 minutos.
         limite = time.monotonic() + tiempo
         while not vuelta.listo.wait(min(0.5, max(0.0, limite - time.monotonic()))):
-            if _quitar_marca_cancelar():
-                raise ErrorVinculo("Se canceló esta conexión para empezar otra.")
+            if cancelable and _quitar_marca_cancelar():
+                raise Cancelada("Se canceló esta conexión para empezar otra.")
             if time.monotonic() >= limite:
                 raise ErrorVinculo("Pasaron 10 minutos sin que el navegador le devolviera la aprobación a esta "
                                    "computadora. Vuelve a pulsar «Conectar esta computadora» en DeBiens.")

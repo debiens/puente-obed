@@ -67,7 +67,11 @@ if (-not $uv) {
 # 2 · Si el chat de Obed esta abierto, se cierra ANTES de reemplazar el puente: en Windows un programa abierto no se
 #     deja reemplazar (y si no, seguiria el de antes). Lo cierra el puente que ya estaba (desde la 0.3.0 sabe hacerlo)
 #     y el puente nuevo lo vuelve a abrir al final.
+#     Se reabre IGUAL que estaba: solo uno en segundo plano (el del boton de DeBiens), y sin comandos si asi estaba;
+#     uno abierto en una ventana de PowerShell se vuelve a abrir alla.
 $reabrir = $false
+$reabrirSin = $false
+$cerrado = ''
 $viejo = $null
 if ($uv) {
   $binViejo = & $uv tool dir --bin 2>$null
@@ -77,10 +81,20 @@ if ($viejo -and (Test-Path -LiteralPath $viejo)) {
   if ($Ensayo) {
     Paso '(ensayo) si el chat de Obed está abierto, se cerraría para actualizar y se volvería a abrir al final'
   } else {
+    $linea = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -match 'obed-puente[^"\s]*"?\s+espejo' -and $_.CommandLine -notmatch '--parar' } |
+      Select-Object -First 1 -ExpandProperty CommandLine
     $dijo = (& $viejo espejo --parar 2>$null | Out-String)
     if ($dijo -match 'se cierra') {
-      $reabrir = $true
-      Paso 'Cerrando el chat de Obed para actualizar (se vuelve a abrir al final)...'
+      if ($linea -and $linea -match '--fondo') {
+        $reabrir = $true
+        if ($linea -match '--sin-comandos') { $reabrirSin = $true }
+      } elseif ($linea) {
+        $cerrado = 'en tu ventana de PowerShell (obed-puente espejo)'
+      } else {
+        $cerrado = 'desde DeBiens (Abrir el chat en tu computadora)'
+      }
+      Paso 'Cerrando el chat de Obed para actualizar...'
       for ($i = 0; $i -lt 45; $i++) {
         $sigue = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
           Where-Object { $_.CommandLine -and $_.CommandLine -match 'obed-puente[^"\s]*"?\s+espejo' }
@@ -113,7 +127,11 @@ if ($uv) {
   if ($LASTEXITCODE -eq 0 -and $bin) { $exe = Join-Path ($bin | Select-Object -First 1).Trim() 'obed-puente.exe' }
 }
 if ($exe -and (Test-Path -LiteralPath $exe)) {
-  if ($Ensayo) { & $exe instalar --ensayo } elseif ($reabrir) { & $exe instalar --reabrir-chat } else { & $exe instalar }
+  if ($Ensayo) { & $exe instalar --ensayo }
+  elseif ($reabrir -and $reabrirSin) { & $exe instalar --reabrir-chat --chat-sin-comandos }
+  elseif ($reabrir) { & $exe instalar --reabrir-chat }
+  else { & $exe instalar }
+  if ($cerrado) { Pendiente ('El chat de Obed se cerró para actualizar: vuelve a abrirlo ' + $cerrado + '.') }
 } else {
   if ($Ensayo) { Paso '(ensayo) luego correría: obed-puente instalar' }
   else { Pendiente 'No encontré obed-puente. Cierra esta ventana, ábrela otra vez y corre: obed-puente instalar'; exit 1 }

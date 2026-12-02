@@ -1901,9 +1901,9 @@ def ruta_estado_chat() -> Path:
 _VERSION_RE = re.compile(r"\d{1,3}\.\d{1,3}\.\d{1,3}")
 
 
-def version_del_chat() -> str | None:
-    """La versión del chat abierto en esta computadora; None si no hay chat abierto; "" si hay uno pero no dice su
-    versión (uno de antes de la 0.3.2: se toma por viejo)."""
+def info_del_chat() -> dict | None:
+    """El chat abierto en esta computadora: {version, fondo, sin_comandos}; None si no hay. Lo de uno de antes de la
+    0.3.2 (que no lo anota) sale como `version` "" y `fondo`/`sin_comandos` None: no se sabe."""
     if not chat_abierto():
         return None
     d = None
@@ -1914,16 +1914,30 @@ def version_del_chat() -> str | None:
         except FileNotFoundError:
             if intento == 0:
                 time.sleep(0.3)  # uno que acaba de tomar su candado todavía no lo escribe
-        except (OSError, ValueError, cfgmod.ArchivoRaro):
-            return ""
-    v = d.get("version") if isinstance(d, dict) else None
-    return v if isinstance(v, str) and _VERSION_RE.fullmatch(v) else ""
+        except (OSError, ValueError, RecursionError, cfgmod.ArchivoRaro):
+            break
+    if not isinstance(d, dict):
+        d = {}
+    v = d.get("version")
+    return {"version": v if isinstance(v, str) and _VERSION_RE.fullmatch(v) else "",
+            "fondo": d.get("fondo") if isinstance(d.get("fondo"), bool) else None,
+            "sin_comandos": d.get("sin_comandos") if isinstance(d.get("sin_comandos"), bool) else None}
 
 
-def _anotar_estado_chat() -> None:
+def version_del_chat() -> str | None:
+    """La versión del chat abierto en esta computadora; None si no hay chat abierto; "" si hay uno pero no dice su
+    versión (uno de antes de la 0.3.2: se toma por viejo)."""
+    i = info_del_chat()
+    return None if i is None else i["version"]
+
+
+def _anotar_estado_chat(*, fondo: bool, sin_comandos: bool) -> None:
+    """(revisión 0.3.2) También si corre en segundo plano y si se abrió con `--sin-comandos`: al cerrarlo para
+    actualizar se vuelve a abrir IGUAL (uno de la terminal no pasa a segundo plano; uno sin comandos no los gana)."""
     try:
         cfgmod.escribir_atomico(ruta_estado_chat(), json.dumps(
-            {"version": VERSION, "pid": os.getpid(), "desde": int(time.time())}).encode("utf-8"), 0o600)
+            {"version": VERSION, "pid": os.getpid(), "desde": int(time.time()), "fondo": fondo,
+             "sin_comandos": sin_comandos}).encode("utf-8"), 0o600)
     except OSError:
         pass
 
@@ -1935,12 +1949,13 @@ def _borrar_estado_chat() -> None:
         pass
 
 
-def lanzar_en_fondo(comando: list[str]) -> bool:
+def lanzar_en_fondo(comando: list[str], *, sin_comandos: bool = False) -> bool:
     """Abre `obed-puente espejo --fondo` como un proceso aparte, sin ventana y sin terminal (lo usa el botón de DeBiens
-    tras conectar o al pedir «Abrir el chat»). Si ya hay uno abierto, el nuevo se cierra solo (el candado)."""
+    tras conectar o al pedir «Abrir el chat»). Si ya hay uno abierto, el nuevo se cierra solo (el candado).
+    (0.3.2) `sin_comandos`: para reabrir uno que se había abierto así."""
     import subprocess
 
-    args = [*comando, "espejo", "--fondo"]
+    args = [*comando, "espejo", "--fondo", *(["--sin-comandos"] if sin_comandos else [])]
     opciones: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                       "close_fds": True}
     if os.name == "nt":  # pragma: no cover - Windows
@@ -1955,10 +1970,12 @@ def lanzar_en_fondo(comando: list[str]) -> bool:
 
 
 def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Callable[[str], object] = _imprimir,
-                  al_perder_el_vinculo: Callable[[str], object] | None = None, **opciones) -> int:
+                  al_perder_el_vinculo: Callable[[str], object] | None = None, en_fondo: bool = False,
+                  sin_comandos: bool = False, **opciones) -> int:
     """`obed-puente espejo`: un solo bucle por computadora (candado), y sólo con la computadora conectada.
     (0.3.2) `al_perder_el_vinculo`: a quién avisar, YA SUELTO el candado, si el chat se cierra porque DeBiens dejó de
-    aceptar a esta computadora (en segundo plano nadie lee la bitácora: el botón de DeBiens pone una ventana)."""
+    aceptar a esta computadora (en segundo plano nadie lee la bitácora: el botón de DeBiens pone una ventana).
+    `en_fondo` y `sin_comandos` (cómo se abrió) se anotan para volver a abrirlo igual tras actualizar."""
     try:
         candado = Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock", esperar=False)
         candado.__enter__()
@@ -1968,7 +1985,7 @@ def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Calla
         return 3
     perdido: str | None = None
     try:
-        _anotar_estado_chat()
+        _anotar_estado_chat(fondo=en_fondo, sin_comandos=sin_comandos)
         try:
             cred = almacen.leer(cfg.origen)
         except llavero.SinLlavero as e:
