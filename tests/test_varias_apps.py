@@ -43,8 +43,11 @@ class Vinculo(unittest.TestCase):
     def test_las_reglas_de_la_carpeta_no_cambian(self):
         # Revisión del puente: cambiar el texto del bloque haría que la cuarentena se llevara CLAUDE.md, AGENTS.md y
         # GEMINI.md al actualizar. La regla de «una app por llamada» llega por DeBiens (initialize, mis_apps y el sello).
+        # El texto entero, fijo al de la 0.3.2: cualquier cambio al bloque se nota aquí antes de mandarlo a una carpeta.
+        import hashlib
         r = asistentes.reglas("/c")
-        self.assertNotIn("mis_apps", r)
+        self.assertEqual(hashlib.sha256(r.encode()).hexdigest(),
+                         "531983c7502fd38029ed00540da3567073f51403f3cf4710630f47da7251f348")
 
     def test_kdialog_texto_llano(self):
         from puente_obed import dialogos
