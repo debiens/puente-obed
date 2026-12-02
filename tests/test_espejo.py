@@ -20,7 +20,7 @@ from unittest import mock
 
 import tests  # noqa: F401
 from tests.falsos import DeBiensFalso
-from puente_obed import acciones, cuarentena, espejo, lanzador, llavero, oauth, ocultar
+from puente_obed import VERSION, acciones, cuarentena, espejo, lanzador, llavero, oauth, ocultar
 from puente_obed import carpeta as carpeta_mod
 from puente_obed import config as cfgmod
 from puente_obed import traduccion as tr
@@ -249,7 +249,7 @@ class DePuntaAPunta(ConEspejo):
         # Al salir: la última llamada dice `saliendo`.
         self.assertEqual(self.parar(), 0)
         self.assertTrue(self.db.cuerpos_pedidos[-1]["saliendo"])
-        self.assertEqual(self.db.cuerpos_pedidos[0]["version"], "0.3.1")
+        self.assertEqual(self.db.cuerpos_pedidos[0]["version"], VERSION)
         self.assertEqual(self.db.cuerpos_pedidos[0]["asistentes"], ["claude", "codex"])
         self.assertTrue(self.db.cuerpos_pedidos[0]["carpeta"])
 
@@ -840,8 +840,11 @@ class Llave(unittest.TestCase):
         self.alm = AlmacenMemoria()
         self._alm = mock.patch.object(llavero, "almacen_de", return_value=self.alm)
         self._alm.start()
+        self._ver = mock.patch.object(acciones, "version_ofrecida", return_value=None)  # (0.3.2) sin salir a la red
+        self._ver.start()
 
     def tearDown(self):
+        self._ver.stop()
         self._alm.stop()
         self._env.stop()
         self.tmp.cleanup()

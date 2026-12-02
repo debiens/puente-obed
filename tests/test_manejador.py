@@ -32,8 +32,20 @@ class Abrir(unittest.TestCase):
         os.environ["PUENTE_OBED_CONFIG"] = self.tmp.name
         cfgmod.guardar_config(cfgmod.Config(servidor="https://app.debiens.com.mx"))
         self.avisos = []
+        # (0.3.2) «Abrir el chat» pregunta antes si el vínculo sirve: aquí nunca se toca el llavero de quien corre las
+        # pruebas ni se sale a la red (las pruebas de eso, en test_reconectar).
+        self._vinculo = mock.patch.object(acciones, "estado_del_vinculo", return_value=(acciones.VINCULO_VALE, None, ""))
+        self._vinculo.start()
+        # (0.3.2) Y nunca se lanza un chat de verdad en segundo plano (antes, la prueba del servidor de la config lo
+        # hacía: un `obed-puente espejo --fondo` real que leía el llavero de quien corría las pruebas).
+        from puente_obed import espejo
+
+        self._lanzar = mock.patch.object(espejo, "lanzar_en_fondo", return_value=True)
+        self._lanzar.start()
 
     def tearDown(self):
+        self._lanzar.stop()
+        self._vinculo.stop()
         os.environ.pop("PUENTE_OBED_CONFIG", None)
         self.tmp.cleanup()
 
@@ -70,9 +82,15 @@ class Abrir(unittest.TestCase):
 
         with Candado(Path(self.tmp.name) / "abrir.lock"):
             with mock.patch.object(acciones, "cmd_conectar") as con:
-                r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: True, avisar=self.avisar)
+                # (0.3.2) Otro flujo a medias: se pregunta si se cancela; con «no», nada.
+                r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: False, avisar=self.avisar)
+                self.assertEqual(r, 3)
+                # Con «sí», se deja la marca para que el de antes se cancele; si no suelta el candado a tiempo, nada.
+                r = acciones.cmd_abrir("debiens-puente://conectar", confirmar=lambda t, x: True, avisar=self.avisar,
+                                       espera_cancelar=0.2)
                 self.assertEqual(r, 3)
                 con.assert_not_called()
+                self.assertIn("No pude cancelar", self.avisos[-1])
 
     def test_abrir_el_chat_confirma_y_usa_la_config(self):
         """`debiens-puente://espejo`: abre el chat en segundo plano sólo si la persona confirma aquí, con el servidor y la

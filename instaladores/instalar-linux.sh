@@ -6,7 +6,7 @@
 set -u
 
 # La VERSIÓN publicada que se instala (una etiqueta del repositorio; nunca lo último de una rama).
-VERSION="0.3.1"
+VERSION="0.3.2"
 URL="https://github.com/debiens/puente-obed/archive/refs/tags/v${VERSION}.zip"
 # Para fijar un commit exacto (una etiqueta se puede mover): su número completo de 40 caracteres. Vacío = la etiqueta.
 COMMIT=""
@@ -53,20 +53,41 @@ if ! command -v uv >/dev/null 2>&1; then
   fi
 fi
 
-# 2 · El puente (se vuelve a bajar entero: así se actualiza)
+# 2 · Si el chat de Obed está abierto, se cierra ANTES de reemplazar el puente (si no, seguiría corriendo el de antes)
+#     y el puente nuevo lo vuelve a abrir al final. Lo cierra el puente que ya estaba (desde la 0.3.0 sabe hacerlo).
+REABRIR=""
+VIEJO=""
+command -v uv >/dev/null 2>&1 && VIEJO="$(uv tool dir --bin 2>/dev/null)/obed-puente"
+if [ -n "$VIEJO" ] && [ -x "$VIEJO" ]; then
+  if [ -n "$ENSAYO" ]; then
+    paso "(ensayo) si el chat de Obed está abierto, se cerraría para actualizar y se volvería a abrir al final"
+  elif "$VIEJO" espejo --parar 2>/dev/null | grep -q "se cierra"; then
+    REABRIR="--reabrir-chat"
+    paso "Cerrando el chat de Obed para actualizar (se vuelve a abrir al final)…"
+    i=0
+    while [ "$i" -lt 45 ] && pgrep -u "$(id -u)" -f "obed-puente.* espejo" >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+  fi
+fi
+
+# 3 · El puente (se vuelve a bajar entero: así se actualiza)
 paso "Puente de Obed desde $URL"
 if [ -n "$ENSAYO" ]; then
   paso "(ensayo) se correría: uv tool install --force --refresh $URL"
 else
-  uv tool install --force --refresh "$URL" || { amarillo "No se pudo instalar el puente. Revisa tu conexión y vuelve a intentarlo."; cerrar 1; }
+  uv tool install --force --refresh "$URL" || {
+    amarillo "No se pudo instalar el puente. Revisa tu conexión y vuelve a intentarlo."
+    [ -n "$REABRIR" ] && amarillo "El chat de Obed quedó cerrado: ábrelo desde DeBiens («Abrir el chat en tu computadora»)."
+    cerrar 1
+  }
   uv tool update-shell >/dev/null 2>&1 || true
 fi
 
-# 3 · Lo demás lo hace el propio puente: carpeta, botón, asistentes, reglas y conectar.
+# 4 · Lo demás lo hace el propio puente: carpeta, botón, asistentes, reglas, conectar y (si se cerró arriba)
+#     volver a abrir el chat de Obed.
 BIN=""
 command -v uv >/dev/null 2>&1 && BIN="$(uv tool dir --bin 2>/dev/null)"
 if [ -n "$BIN" ] && [ -x "$BIN/obed-puente" ]; then
-  "$BIN/obed-puente" instalar $ENSAYO
+  "$BIN/obed-puente" instalar $ENSAYO $REABRIR
 elif [ -n "$ENSAYO" ]; then
   paso "(ensayo) luego correría: obed-puente instalar"
 else

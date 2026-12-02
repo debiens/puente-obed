@@ -3,6 +3,13 @@
 Como el instalador de la oficina: revisa qué hay, pide la carpeta (con el selector del sistema y «Sí, confío»),
 registra el botón y el MCP en cada asistente que encuentre, deja las reglas de Obed en la carpeta, ofrece conectar y
 termina diciendo, en amarillo, lo que quedó pendiente. Se vuelve a correr para actualizar; `--ensayo` no escribe nada.
+
+(0.3.2) Actualizar deja la computadora CONECTADA Y ESCUCHANDO, o dice claro qué hacer:
+  · el chat de Obed que estaba abierto con la versión de antes se cierra y, al final, se vuelve a abrir con ésta (antes
+    seguía corriendo el programa viejo: «como que se quedó con la anterior»);
+  · «ya está conectada» sólo si DeBiens acepta el vínculo AHORA; si lo rechazó (venció, se revocó o se perdió al
+    renovarse), se ofrece volver a conectar en ese momento;
+  · si DeBiens ofrece una versión más nueva que la de este instalador (uno viejo que se quedó en Descargas), se dice.
 """
 
 from __future__ import annotations
@@ -14,7 +21,10 @@ import sys
 from puente_obed import VERSION, asistentes, dialogos, manejador, url_de_version
 from puente_obed import config as cfgmod
 from puente_obed import llavero
-from puente_obed.acciones import TITULO, amarillo, cmd_conectar, elegir_carpeta
+from puente_obed.acciones import (
+    NO_SE_SABE, TITULO, VINCULO_PERDIDO, VINCULO_SUSPENDIDO, VINCULO_VALE, _abrir_chat_en_fondo, amarillo,
+    cmd_conectar, describir_vinculo, elegir_carpeta, es_mas_nueva, estado_del_vinculo, version_ofrecida,
+)
 from puente_obed.carpeta import ErrorCarpeta, comprobar_raiz_guardada, validar_raiz
 
 
@@ -22,8 +32,29 @@ def _paso(texto: str) -> None:
     print(f"· {texto}")
 
 
+def cerrar_chat_viejo(*, ensayo: bool = False, esperar: float = 45.0) -> tuple[bool, str | None]:
+    """Si hay un chat de Obed abierto con OTRA versión (o sin decir cuál: uno de antes de la 0.3.2), lo cierra.
+    Devuelve (había uno que se cerró o se cerraría, un pendiente si no se cerró a tiempo)."""
+    from puente_obed import espejo
+
+    v = espejo.version_del_chat()
+    if v is None or v == VERSION:
+        return False, None
+    if ensayo:
+        _paso("Se cerraría el chat de Obed que está abierto con la versión de antes, y se volvería a abrir al final.")
+        return True, None
+    _paso("Cierro el chat de Obed que estaba abierto con la versión de antes (se vuelve a abrir al final)…")
+    espejo.pedir_que_pare()
+    if espejo.esperar_que_cierre(esperar):
+        return True, None
+    return True, ("El chat de Obed de antes no se cerró a tiempo: ciérralo con «obed-puente espejo --parar» y ábrelo "
+                  "otra vez desde DeBiens («Abrir el chat en tu computadora»).")
+
+
 def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str | None = None,
-             archivo: bool = False, sin_preguntas: bool = False) -> int:
+             archivo: bool = False, sin_preguntas: bool = False, reabrir_chat: bool = False) -> int:
+    """`reabrir_chat`: el instalador de doble clic ya cerró el chat de Obed para poder reemplazar el puente (en Windows
+    un programa abierto no se deja reemplazar); al terminar se vuelve a abrir, ya con esta versión."""
     print(f"Puente de Obed {VERSION} · {cfgmod.sistema()} · Python {sys.version.split()[0]}"
           + (" · MODO ENSAYO: no se escribe nada" if ensayo else ""))
     pendientes: list[str] = []
@@ -40,6 +71,19 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
         print(f"No se instaló: {e}")
         return 1
     _paso(f"Servidor de DeBiens: {origen}")
+
+    # 0 · ¿Es la versión que ofrece DeBiens? Un instalador viejo (el que se quedó en Descargas) instala la vieja.
+    ofrecida = version_ofrecida(origen)
+    if ofrecida and es_mas_nueva(ofrecida, VERSION):
+        pendientes.append(f"Este instalador es de la versión {VERSION}, pero DeBiens ya ofrece la {ofrecida}. Baja el "
+                          "instalador nuevo en DeBiens (Configuración › Conectar por MCP › «Descargar el Puente de "
+                          "Obed») y córrelo: el que tienes en Descargas es viejo.")
+
+    # 0b · El chat de Obed abierto con la versión de antes se cierra (y se vuelve a abrir al final).
+    cerrado, problema = cerrar_chat_viejo(ensayo=ensayo)
+    if problema:
+        pendientes.append(problema)
+    reabrir = reabrir_chat or cerrado
 
     # 1 · La carpeta de trabajo
     raiz = None
@@ -107,25 +151,49 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
     else:
         _paso(f"Se guardaría la configuración en {cfgmod.casa_corta(cfgmod.ruta_config())}")
 
-    # 6 · Conectar
-    conectado = False
-    try:
-        conectado = llavero.almacen_de(cfg).leer(cfg.origen) is not None
-    except llavero.SinLlavero:
-        pass
+    # 6 · Conectar. (0.3.2) «Conectada» = DeBiens acepta el vínculo AHORA; en ensayo no se le pregunta (renovar
+    #     escribiría en el llavero) y sólo se mira lo guardado.
+    estado, info, texto = estado_del_vinculo(cfg, llavero.almacen_de(cfg), preguntar_a_debiens=not ensayo)
+    conectado = estado == VINCULO_VALE
     if conectado:
-        _paso("Esta computadora ya está conectada con DeBiens («obed-puente diagnostico» lo comprueba).")
-    elif ensayo or sin_preguntas:
-        pendientes.append("Conectar esta computadora: botón «Conectar esta computadora» en DeBiens (Configuración › "
-                          "Conexiones) u «obed-puente conectar».")
-    elif dialogos.confirmar(TITULO, "¿Conectar esta computadora con DeBiens ahora? Se abrirá tu navegador."):
-        codigo, mensaje = cmd_conectar()
-        print(mensaje)
-        if codigo != 0:
-            pendientes.append("Conectar esta computadora: «obed-puente conectar».")
+        _paso("Esta computadora ya está conectada con DeBiens: DeBiens lo confirmó"
+              + (f" ({describir_vinculo(info)})." if info else "."))
+    elif estado == VINCULO_SUSPENDIDO:
+        pendientes.append(texto)
+    elif estado == NO_SE_SABE and not ensayo:
+        pendientes.append(f"No pude comprobar con DeBiens el vínculo de esta computadora: {texto} Vuelve a intentarlo "
+                          "con «obed-puente diagnostico»; si dice que tiene problema, pulsa «Conectar esta computadora» "
+                          "en DeBiens.")
+    elif estado == NO_SE_SABE:
+        _paso("(ensayo) Hay un vínculo guardado; al instalar de verdad se le pregunta a DeBiens si sigue sirviendo.")
     else:
-        pendientes.append("Conectar esta computadora: botón «Conectar esta computadora» en DeBiens u «obed-puente "
-                          "conectar».")
+        roto = estado == VINCULO_PERDIDO
+        if roto:
+            print(amarillo(texto))
+        if ensayo or sin_preguntas:
+            pendientes.append(("Volver a conectar" if roto else "Conectar") + " esta computadora: botón «Conectar esta "
+                              "computadora» en DeBiens (en la ventana de Obed o en Configuración › Conectar por MCP) u "
+                              "«obed-puente conectar».")
+        elif dialogos.confirmar(TITULO, (texto + "\n\n¿Volver a conectarla ahora?" if roto else
+                                         "¿Conectar esta computadora con DeBiens ahora?") + " Se abrirá tu navegador."):
+            codigo, mensaje = cmd_conectar()
+            print(mensaje)
+            conectado = codigo == 0
+            if not conectado:
+                pendientes.append("Conectar esta computadora: «obed-puente conectar».")
+        else:
+            pendientes.append(("Volver a conectar" if roto else "Conectar") + " esta computadora: botón «Conectar esta "
+                              "computadora» en DeBiens u «obed-puente conectar».")
+
+    # 7 · (0.3.2) El chat de Obed que se cerró para actualizar se vuelve a abrir, ya con esta versión.
+    if reabrir and not ensayo:
+        if conectado and cfg.carpeta and _abrir_chat_en_fondo():
+            _paso(f"El chat de Obed quedó abierto otra vez en esta computadora, con la versión {VERSION}.")
+        else:
+            pendientes.append("Abrir el chat de Obed: en DeBiens, ventana de Obed, «Abrir el chat en tu computadora» "
+                              "(o «obed-puente espejo» en una terminal).")
+    elif reabrir:
+        _paso("(ensayo) Al final se volvería a abrir el chat de Obed.")
 
     print()
     if pendientes:
@@ -139,7 +207,9 @@ def instalar(*, ensayo: bool = False, carpeta: str | None = None, servidor: str 
 
 def actualizar(*, ensayo: bool = False, version: str | None = None) -> int:
     """Vuelve a instalar desde la ETIQUETA de una versión (la de ahora, o la que se pida con `--version`). Una versión
-    nueva viene con su instalador nuevo: volver a correrlo también actualiza."""
+    nueva viene con su instalador nuevo: volver a correrlo también actualiza. (0.3.2) Antes de reemplazar el puente
+    cierra el chat de Obed abierto (en Windows un programa abierto no se deja reemplazar; en los demás seguiría el de
+    antes) y el puente nuevo lo vuelve a abrir al terminar."""
     if version is not None and not re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", version):
         print("La versión va como 1.2.3.")
         return 1
@@ -151,9 +221,19 @@ def actualizar(*, ensayo: bool = False, version: str | None = None) -> int:
     print(("Se correría: " if ensayo else "Instalando: ") + " ".join(orden[1:]))
     if ensayo:
         return 0
+    from puente_obed import espejo
+
+    abierto = espejo.chat_abierto()
+    if abierto:
+        print("Cierro el chat de Obed para actualizar (se vuelve a abrir al terminar)…")
+        espejo.pedir_que_pare()
+        espejo.esperar_que_cierre()
     r = subprocess.run(orden)
     if r.returncode != 0:
-        print("No se pudo instalar. Vuelve a intentarlo o corre el instalador de tu sistema.")
+        print("No se pudo instalar. Vuelve a intentarlo o corre el instalador de tu sistema"
+              + (" (en Windows, cierra antes tu asistente: Claude Code, Codex…)." if sys.platform == "win32" else "."))
+        if abierto and _abrir_chat_en_fondo():  # se queda la versión de antes, pero con su chat abierto como estaba
+            print("El chat de Obed quedó abierto otra vez, con la versión de antes.")
         return 1
     nuevo = asistentes.comando_puente()
-    return subprocess.run([*nuevo, "instalar", "--sin-preguntas"]).returncode
+    return subprocess.run([*nuevo, "instalar", "--sin-preguntas", *(["--reabrir-chat"] if abierto else [])]).returncode

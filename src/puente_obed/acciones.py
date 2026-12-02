@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import os
 import platform
+import re
 import sys
 import webbrowser
 from datetime import datetime
@@ -166,20 +167,121 @@ def cmd_desvincular(*, todo: bool = False) -> int:
     return 0
 
 
+# ── ¿El vínculo sirve de verdad? (0.3.2) ──────────────────────────────────────
+
+SIN_VINCULO, VINCULO_PERDIDO, VINCULO_VALE, VINCULO_SUSPENDIDO, NO_SE_SABE = (
+    "sin", "perdido", "vale", "suspendido", "no_se_sabe")
+TEXTO_PERDIDO = ("El vínculo de esta computadora con DeBiens ya no sirve: DeBiens lo rechazó (venció, se revocó o se "
+                 "perdió al renovarse).")
+_VERSION = re.compile(r"\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+def estado_del_vinculo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, preguntar_a_debiens: bool = True,
+                       remoto: Remoto | None = None) -> tuple[str, dict | None, str]:
+    """(estado, lo que DeBiens dice del vínculo, el texto para la persona). Antes de la 0.3.2 «conectada» era «hay algo
+    guardado en el llavero», aunque DeBiens ya lo hubiera rechazado: el instalador decía «ya está conectada» y el botón
+    abría un chat que se cerraba solo. Ahora:
+      · `sin`: no hay nada guardado;
+      · `perdido`: lo guardado ya lo rechazó DeBiens al renovarlo (marcado en el llavero), o lo rechaza ahora;
+      · `vale`: DeBiens lo acepta AHORA (sólo preguntándole: sin preguntar —el modo ensayo— nunca es `vale`);
+      · `suspendido`: DeBiens tiene suspendida esta conexión (se reanuda allá, no aquí);
+      · `no_se_sabe`: sin red, sin llavero o una respuesta que no se entiende: no se afirma nada."""
+    try:
+        cred = almacen.leer(cfg.origen)
+    except llavero.SinLlavero as e:
+        return NO_SE_SABE, None, str(e)
+    if not cred:
+        return SIN_VINCULO, None, "Esta computadora no está conectada con DeBiens."
+    if cred.get("perdido"):
+        return VINCULO_PERDIDO, None, TEXTO_PERDIDO
+    if not preguntar_a_debiens:
+        return NO_SE_SABE, None, "Hay un vínculo guardado; no se le preguntó a DeBiens si sigue sirviendo."
+    r = remoto or Remoto(oauth.Sesion(cfg, almacen))
+    try:
+        info = r.info_vinculo()
+        if info is None:  # un DeBiens sin /api/obed/vinculo: basta que su MCP conteste
+            r.llamar("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "puente-obed", "version": VERSION}})
+        return VINCULO_VALE, info, "DeBiens acepta el vínculo de esta computadora."
+    except (oauth.SinVinculo, oauth.VinculoPerdido):
+        return VINCULO_PERDIDO, None, TEXTO_PERDIDO
+    except ErrorRemoto as e:
+        if e.codigo == 403:
+            return VINCULO_SUSPENDIDO, None, ("DeBiens tiene suspendida la conexión de esta computadora: la reanuda quien "
+                                              "administra tu cuenta en Configuración › Conectar por MCP, o vuelve a "
+                                              "conectarla.")
+        return NO_SE_SABE, None, f"DeBiens no confirmó el vínculo ({e})."
+    except (oauth.ErrorVinculo, ErrorRed, llavero.SinLlavero) as e:
+        return NO_SE_SABE, None, str(e)
+
+
+def version_ofrecida(origen: str) -> str | None:
+    """(0.3.2) La versión del Puente que ofrece descargar ese DeBiens (`etiqueta` de `/api/obed/puente`, «v1.2.3»), o
+    None. Sirve para avisar si se corrió un instalador viejo (uno que se quedó en Descargas)."""
+    try:
+        d = metadatos_del_puente(origen)
+    except Exception:  # es un aviso: nunca tumba lo demás
+        return None
+    e = d.get("etiqueta") if isinstance(d, dict) else None
+    return e[1:] if isinstance(e, str) and e.startswith("v") and _VERSION.fullmatch(e[1:]) else None
+
+
+def es_mas_nueva(a: str | None, b: str | None) -> bool:
+    """¿La versión `a` es más nueva que la `b`? (las dos como 1.2.3; si una no se entiende, no)."""
+    def partes(v):
+        return tuple(int(x) for x in v.split(".")) if isinstance(v, str) and _VERSION.fullmatch(v) else None
+    pa, pb = partes(a), partes(b)
+    return bool(pa and pb and pa > pb)
+
+
 # ── El botón (lo que abre el sistema con debiens-puente://) ───────────────────
 
-def _abrir_chat_en_fondo(lanzar=None) -> bool:
+def _abrir_chat_en_fondo(lanzar=None, *, esperar_cierre: float = 45.0) -> bool:
     """El chat de Obed en segundo plano (`obed-puente espejo --fondo`): lo que deja que la ventana de Obed en DeBiens
-    siga sola después de conectar, sin abrir una terminal."""
+    siga sola después de conectar, sin abrir una terminal. (0.3.2) Si ya hay uno abierto pero corre OTRA versión (el
+    de antes de actualizar: en macOS y Linux el programa viejo sigue vivo aunque se reemplace), se cierra y se abre éste;
+    antes se daba por bueno y la computadora se quedaba con el de antes."""
     from puente_obed import espejo
 
-    if espejo.chat_abierto():
+    v = espejo.version_del_chat()
+    if v == VERSION:
         return True
+    if v is not None:
+        espejo.pedir_que_pare()
+        if not espejo.esperar_que_cierre(esperar_cierre):
+            return False
     return (lanzar or espejo.lanzar_en_fondo)(asistentes.comando_puente())
 
 
+def _tomar_el_boton(confirmar, avisar, espera: float) -> Candado | None:
+    """El candado del botón (un flujo a la vez). (0.3.2) Si otro se quedó a medias —una conexión esperando al navegador
+    que nunca volvió—, se ofrece cancelarlo y seguir, en vez de decir «ya hay una conexión en curso» hasta 10 minutos."""
+    ruta = cfgmod.asegurar_carpeta_config() / "abrir.lock"
+    try:
+        c = Candado(ruta, esperar=False)
+        c.__enter__()
+        return c
+    except CandadoOcupado:
+        pass
+    if not confirmar(TITULO, "Hay una conexión de esta computadora a medias: se empezó antes y el navegador no ha "
+                             "devuelto la aprobación (o una ventana del Puente sigue esperando tu respuesta).\n\n"
+                             "¿La cancelo y empiezo de nuevo? Si tú no pulsaste nada en DeBiens, contesta que no."):
+        return None
+    oauth.pedir_cancelar()
+    try:
+        c = Candado(ruta, esperar=True, tiempo=espera)
+        c.__enter__()
+        return c
+    except CandadoOcupado:
+        avisar(TITULO, "No pude cancelar lo que estaba en curso: puede ser una ventana del Puente esperando tu respuesta "
+                       "(búscala detrás de las demás) o una conexión de una versión anterior del Puente. Termínala, o "
+                       "espera unos minutos (como mucho 10), y vuelve a pulsar el botón en DeBiens.")
+        return None
+
+
 def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
-              abrir_navegador=webbrowser.open, elegir=dialogos.elegir_carpeta, lanzar_chat=None) -> int:
+              abrir_navegador=webbrowser.open, elegir=dialogos.elegir_carpeta, lanzar_chat=None,
+              espera_cancelar: float = 15.0) -> int:
     accion = manejador.accion_del_enlace(url)
     if accion is None:
         avisar(TITULO, "Ese enlace no es del Puente de Obed. No hice nada.")
@@ -189,19 +291,35 @@ def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
     except cfgmod.ErrorConfig as e:
         avisar(TITULO, str(e))
         return 1
-    try:
-        candado = Candado(cfgmod.asegurar_carpeta_config() / "abrir.lock", esperar=False)
-        candado.__enter__()
-    except CandadoOcupado:
-        avisar(TITULO, "Ya hay una conexión en curso en esta computadora. Termínala en tu navegador.")
+    candado = _tomar_el_boton(confirmar, avisar, espera_cancelar)
+    if candado is None:
         return 3
     try:
+        try:
+            cfg = cfgmod.leer_config()  # la de ahora: el flujo que se canceló pudo cambiarla mientras se esperaba
+        except cfgmod.ErrorConfig as e:
+            avisar(TITULO, str(e))
+            return 1
+        equipo = cfgmod.nombre_equipo()
         if accion == "espejo":
             # Abrir el chat de Obed aquí: la ventana de Obed en DeBiens lo pide cuando la computadora no escucha. Una
             # página ajena también puede disparar el enlace: por eso se confirma aquí, con el servidor de la
             # configuración local (nunca del enlace) y la carpeta donde trabajará el asistente.
             if not cfg.carpeta:
                 avisar(TITULO, "Primero elige la carpeta de trabajo (en DeBiens, «Elegir la carpeta», u «obed-puente carpeta»).")
+                return 1
+            # (0.3.2) Con el vínculo roto, abrir el chat no sirve (se cerraba solo y DeBiens seguía sin respuesta): se
+            # ofrece volver a conectar, y al terminar queda abierto el chat.
+            estado, _, texto = estado_del_vinculo(cfg, llavero.almacen_de(cfg))
+            if estado in (SIN_VINCULO, VINCULO_PERDIDO):
+                return _conectar_desde_el_boton(
+                    cfg, f"{texto}\n\n¿Volver a conectar esta computadora ({equipo}) con DeBiens ({cfg.origen})? Se "
+                         "abrirá tu navegador para que entres con tu cuenta y apruebes; después queda abierto el chat "
+                         "de Obed. Si tú no lo pediste, contesta que no.",
+                    confirmar=confirmar, avisar=avisar, abrir_navegador=abrir_navegador, elegir=elegir,
+                    lanzar_chat=lanzar_chat)
+            if estado == VINCULO_SUSPENDIDO:
+                avisar(TITULO, texto)
                 return 1
             if not confirmar(TITULO, f"¿Abrir el chat de Obed en esta computadora?\n\nLo que pidas en la ventana de Obed "
                                      f"de DeBiens ({cfg.origen}) lo hará tu asistente aquí, en {cfg.carpeta}; lo que "
@@ -226,39 +344,46 @@ def cmd_abrir(url: str, *, confirmar=dialogos.confirmar, avisar=dialogos.avisar,
             asistentes.poner_reglas(raiz)
             avisar(TITULO, f"Listo: la carpeta de trabajo es {raiz}.")
             return 0
-        # conectar
-        equipo = cfgmod.nombre_equipo()
-        if not confirmar(TITULO, f"¿Conectar esta computadora ({equipo}) con DeBiens ({cfg.origen})?\n\nSe abrirá tu "
-                                 "navegador para que entres con tu cuenta y apruebes; después queda abierto el chat de "
-                                 "Obed en esta computadora. Si tú no pulsaste «Conectar esta computadora», contesta que "
-                                 "no."):
-            return 1
-
-        def navegador(u: str) -> None:
-            if not abrir_navegador(u):
-                avisar(TITULO, f"No pude abrir el navegador. Copia esta dirección en él:\n\n{u}")
-
-        codigo, mensaje = cmd_conectar(abrir_navegador=navegador, avisar=lambda t: print(t, file=sys.stderr))
-        if codigo == 0 and not cfg.carpeta:
-            raiz = None
-            try:
-                raiz = elegir_carpeta(None, confirmar=confirmar, elegir=elegir)
-            except ErrorCarpeta as e:
-                avisar(TITULO, str(e))
-            if raiz is not None:
-                cfg = cfgmod.leer_config()
-                cfg.carpeta = str(raiz)
-                cfgmod.guardar_config(cfg)
-                asistentes.poner_reglas(raiz)
-        if codigo == 0 and cfgmod.leer_config().carpeta:
-            # Conectada y con carpeta: el chat de Obed queda abierto en segundo plano, y la ventana de Obed de DeBiens
-            # sigue sola (la confirmación de arriba ya lo dijo).
-            if _abrir_chat_en_fondo(lanzar_chat):
-                mensaje += " El chat de Obed quedó abierto en esta computadora: sigue en la ventana de Obed de DeBiens."
-        avisar(TITULO, mensaje)
-        return codigo
+        # conectar: SIEMPRE conecta de nuevo (con un vínculo roto, guardado o no, es lo que lo arregla).
+        return _conectar_desde_el_boton(
+            cfg, f"¿Conectar esta computadora ({equipo}) con DeBiens ({cfg.origen})?\n\nSe abrirá tu navegador para que "
+                 "entres con tu cuenta y apruebes; después queda abierto el chat de Obed en esta computadora. Si tú no "
+                 "pulsaste «Conectar esta computadora», contesta que no.",
+            confirmar=confirmar, avisar=avisar, abrir_navegador=abrir_navegador, elegir=elegir, lanzar_chat=lanzar_chat)
     finally:
         candado.__exit__(None, None, None)
+
+
+def _conectar_desde_el_boton(cfg: cfgmod.Config, pregunta: str, *, confirmar, avisar, abrir_navegador, elegir,
+                             lanzar_chat) -> int:
+    """Conectar (o volver a conectar) desde el botón: se confirma AQUÍ, se abre el navegador, se pide la carpeta si
+    falta y queda abierto el chat de Obed en segundo plano."""
+    if not confirmar(TITULO, pregunta):
+        return 1
+
+    def navegador(u: str) -> None:
+        if not abrir_navegador(u):
+            avisar(TITULO, f"No pude abrir el navegador. Copia esta dirección en él:\n\n{u}")
+
+    codigo, mensaje = cmd_conectar(abrir_navegador=navegador, avisar=lambda t: print(t, file=sys.stderr))
+    if codigo == 0 and not cfg.carpeta:
+        raiz = None
+        try:
+            raiz = elegir_carpeta(None, confirmar=confirmar, elegir=elegir)
+        except ErrorCarpeta as e:
+            avisar(TITULO, str(e))
+        if raiz is not None:
+            cfg = cfgmod.leer_config()
+            cfg.carpeta = str(raiz)
+            cfgmod.guardar_config(cfg)
+            asistentes.poner_reglas(raiz)
+    if codigo == 0 and cfgmod.leer_config().carpeta:
+        # Conectada y con carpeta: el chat de Obed queda abierto en segundo plano, y la ventana de Obed de DeBiens
+        # sigue sola (la confirmación de arriba ya lo dijo).
+        if _abrir_chat_en_fondo(lanzar_chat):
+            mensaje += " El chat de Obed quedó abierto en esta computadora: sigue en la ventana de Obed de DeBiens."
+    avisar(TITULO, mensaje)
+    return codigo
 
 
 # ── El MCP local ─────────────────────────────────────────────────────────────
@@ -318,8 +443,14 @@ def cmd_espejo(*, sin_comandos: bool = False, fondo: bool = False, parar: bool =
     comandos = comandos_encendidos(cfg) and not sin_comandos
     adelantar = adelantar_encendido(cfg)
     if fondo:
+        # (0.3.2) En segundo plano nadie lee la bitácora: si DeBiens deja de aceptar a esta computadora (el vínculo
+        # venció, se revocó o se perdió al renovarse), se dice en una ventana, una vez, ya cerrado el chat. Antes se
+        # cerraba en silencio y DeBiens seguía diciendo que la computadora estaba conectada.
         return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), avisar=espejo.avisar_en_bitacora(),
-                                    comandos=comandos, max_inactivo=espejo.INACTIVO_FONDO, adelantar=adelantar)
+                                    comandos=comandos, max_inactivo=espejo.INACTIVO_FONDO, adelantar=adelantar,
+                                    al_perder_el_vinculo=lambda m: dialogos.avisar(
+                                        TITULO, "El chat de Obed se cerró en esta computadora.\n\n" + m + "\n\nEn "
+                                        "DeBiens, en la ventana de Obed, pulsa «Volver a conectar»."))
     return espejo.correr_espejo(cfg, llavero.almacen_de(cfg), comandos=comandos, adelantar=adelantar)
 
 
@@ -448,6 +579,10 @@ def cmd_diagnostico() -> int:
         print(f"Configuración con problema: {e}")
         return 1
     print(f"Servidor: {cfg.origen}")
+    ofrecida = version_ofrecida(cfg.origen)
+    if ofrecida:
+        print(f"Versión que ofrece DeBiens: {ofrecida}" + (" (ESTA COMPUTADORA TIENE UNA VIEJA: baja el instalador nuevo "
+                                                          "en DeBiens)" if es_mas_nueva(ofrecida, VERSION) else ""))
     if cfg.carpeta:
         existe = "existe" if os.path.isdir(cfg.carpeta) else "NO EXISTE"
         print(f"Carpeta de trabajo: {cfgmod.casa_corta(cfg.carpeta)} ({existe})")
@@ -457,8 +592,12 @@ def cmd_diagnostico() -> int:
     try:
         from puente_obed import espejo as _espejo
 
-        print("Chat de Obed en DeBiens: " + ("abierto en esta computadora" if _espejo.chat_abierto() else
-                                             "cerrado (se abre desde la ventana de Obed o con «obed-puente espejo»)")
+        v = _espejo.version_del_chat()
+        print("Chat de Obed en DeBiens: " + (
+            "cerrado (se abre desde la ventana de Obed o con «obed-puente espejo»)" if v is None else
+            f"abierto en esta computadora (versión {v})" if v == VERSION else
+            "abierto, pero con OTRA versión del puente (la de antes de actualizar): ciérralo con «obed-puente espejo "
+            "--parar» y ábrelo otra vez desde DeBiens")
               + "; comandos " + ("encendidos" if comandos_encendidos(cfg) else "apagados"))
     except Exception:  # el diagnóstico no se cae por esto
         pass
@@ -481,6 +620,10 @@ def cmd_diagnostico() -> int:
     if not cred:
         print("Vínculo: esta computadora no está conectada (botón «Conectar esta computadora» u «obed-puente conectar»).")
         return 0
+    if cred.get("perdido"):
+        print(f"Vínculo: PERDIDO. {TEXTO_PERDIDO} Vuelve a conectarla: botón «Conectar esta computadora» en DeBiens u "
+              "«obed-puente conectar».")
+        return 1
     remoto = Remoto(oauth.Sesion(cfg, almacen))
     try:
         info = remoto.info_vinculo()

@@ -201,12 +201,33 @@ def _tokens(r: red.Respuesta) -> dict:
             "access_expira": int(time.time()) + dura, "scope": str(d.get("scope") or "")[:40]}
 
 
+def marca_cancelar():
+    """(0.3.2) La marca con que otra pulsación de «Conectar esta computadora» le pide a una conexión que se quedó
+    esperando al navegador (la persona aprobó y el código nunca volvió, o cerró la pestaña) que se cancele. Vive en la
+    carpeta de configuración (sólo de la persona); quien espera la mira cada medio segundo y la borra al verla."""
+    return cfgmod.carpeta_config() / "conectar.cancelar"
+
+
+def pedir_cancelar() -> None:
+    cfgmod.asegurar_carpeta_config()
+    cfgmod.escribir_atomico(marca_cancelar(), b"cancelar\n", 0o600)
+
+
+def _quitar_marca_cancelar() -> bool:
+    try:
+        marca_cancelar().unlink()
+        return True
+    except OSError:
+        return False
+
+
 def conectar(cfg: cfgmod.Config, almacen: Almacen, *, abrir_navegador: Callable[[str], object],
              avisar: Callable[[str], object] = print, solo_leer: bool = False, tiempo: float = 600.0,
              nombre: str | None = None) -> dict:
     """El flujo entero. Devuelve la credencial nueva (ya guardada). `abrir_navegador` se inyecta (pruebas)."""
     almacen.comprobar()
     origen = cfg.origen
+    _quitar_marca_cancelar()  # una que quedó de antes (de una conexión que ya no está) no cancela ésta
     meta = descubrir(origen)
     vuelta = _Vuelta()
     hilo = threading.Thread(target=vuelta.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
@@ -223,8 +244,15 @@ def conectar(cfg: cfgmod.Config, almacen: Almacen, *, abrir_navegador: Callable[
             abrir_navegador(url)
         except Exception:
             pass
-        if not vuelta.listo.wait(tiempo):
-            raise ErrorVinculo("Pasaron 10 minutos sin respuesta de DeBiens. Vuelve a intentarlo.")
+        # (0.3.2) Se espera de medio en medio segundo: así otra pulsación de «Conectar esta computadora» puede cancelar
+        # ésta (la marca) en vez de toparse con «ya hay una conexión en curso» hasta 10 minutos.
+        limite = time.monotonic() + tiempo
+        while not vuelta.listo.wait(min(0.5, max(0.0, limite - time.monotonic()))):
+            if _quitar_marca_cancelar():
+                raise ErrorVinculo("Se canceló esta conexión para empezar otra.")
+            if time.monotonic() >= limite:
+                raise ErrorVinculo("Pasaron 10 minutos sin que el navegador le devolviera la aprobación a esta "
+                                   "computadora. Vuelve a pulsar «Conectar esta computadora» en DeBiens.")
         p = vuelta.params or {}
     finally:
         vuelta.shutdown()

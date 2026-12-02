@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "puente-obed"
-version = "0.3.1"
+version = "0.3.2"
 description = "Puente de Obed: conecta tu asistente de terminal con DeBiens y le da una carpeta de trabajo."
 readme = "README.md"
 license = { file = "LICENSE" }

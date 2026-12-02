@@ -323,6 +323,9 @@ def resumen(c: dict | None) -> str:
     """Qué hay guardado, SIN enseñar ningún valor."""
     if not c:
         return "sin vínculo guardado"
+    if c.get("perdido"):
+        # (0.3.2) Guardado pero sin servir: DeBiens lo rechazó al renovarlo (venció, se revocó o se cortó a medias).
+        return "vínculo guardado pero PERDIDO (DeBiens ya no lo acepta: vuelve a conectar)"
     vence = c.get("access_expira") or 0
     vivo = "vigente" if vence > time.time() else "por renovar"
     return f"vínculo guardado (acceso {vivo})"

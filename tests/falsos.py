@@ -70,6 +70,7 @@ class DeBiensFalso:
         self.errores_espejo: list[str] = []               # lo que este falso rechazó por mal formado
         self.catalogos: list[dict] = []                   # (0.3.0) lo que contó el puente de sus asistentes
         self.catalogo_404 = False                         # un DeBiens sin la ruta del catálogo
+        self.etiqueta: str | None = None                  # (0.3.2) la versión que ofrece descargar («v1.2.3»)
         self.hilo = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self.hilo.start()
 
@@ -220,7 +221,8 @@ class _Manejador(BaseHTTPRequestHandler):
             if app.sin_puente:
                 return self._json(404, {"error": "no"})
             return self._json(200, {"ok": True, "version": 1, "mcp": f"{o}/api/mcp",
-                                    "descargas": [f"{o}/doc/", *app.extra_puente]})
+                                    "descargas": [f"{o}/doc/", *app.extra_puente],
+                                    **({"etiqueta": app.etiqueta} if app.etiqueta else {})})
         if p.path in app.descargas:
             estado, cab, cuerpo = app.descargas[p.path]
             self.send_response(estado)

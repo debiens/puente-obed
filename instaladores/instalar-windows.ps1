@@ -8,7 +8,7 @@ param([switch]$Ensayo)
 $ErrorActionPreference = 'Continue'
 
 # La VERSION publicada que se instala (una etiqueta del repositorio; nunca lo ultimo de una rama).
-$VERSION = '0.3.1'
+$VERSION = '0.3.2'
 $URL = "https://github.com/debiens/puente-obed/archive/refs/tags/v$VERSION.zip"
 # Para fijar un commit exacto (una etiqueta se puede mover): su numero completo de 40 caracteres. Vacio = la etiqueta.
 $COMMIT = ''
@@ -64,24 +64,56 @@ if (-not $uv) {
   }
 }
 
-# 2 · El puente (se vuelve a bajar entero: así se actualiza)
+# 2 · Si el chat de Obed esta abierto, se cierra ANTES de reemplazar el puente: en Windows un programa abierto no se
+#     deja reemplazar (y si no, seguiria el de antes). Lo cierra el puente que ya estaba (desde la 0.3.0 sabe hacerlo)
+#     y el puente nuevo lo vuelve a abrir al final.
+$reabrir = $false
+$viejo = $null
+if ($uv) {
+  $binViejo = & $uv tool dir --bin 2>$null
+  if ($LASTEXITCODE -eq 0 -and $binViejo) { $viejo = Join-Path ($binViejo | Select-Object -First 1).Trim() 'obed-puente.exe' }
+}
+if ($viejo -and (Test-Path -LiteralPath $viejo)) {
+  if ($Ensayo) {
+    Paso '(ensayo) si el chat de Obed está abierto, se cerraría para actualizar y se volvería a abrir al final'
+  } else {
+    $dijo = (& $viejo espejo --parar 2>$null | Out-String)
+    if ($dijo -match 'se cierra') {
+      $reabrir = $true
+      Paso 'Cerrando el chat de Obed para actualizar (se vuelve a abrir al final)...'
+      for ($i = 0; $i -lt 45; $i++) {
+        $sigue = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+          Where-Object { $_.CommandLine -and $_.CommandLine -match 'obed-puente[^"\s]*"?\s+espejo' }
+        if (-not $sigue) { break }
+        Start-Sleep -Seconds 1
+      }
+    }
+  }
+}
+
+# 3 · El puente (se vuelve a bajar entero: así se actualiza)
 Paso ('Puente de Obed desde ' + $URL)
 if ($Ensayo) {
   Paso ('(ensayo) se correría: uv tool install --force --refresh ' + $URL)
 } else {
   & $uv tool install --force --refresh $URL 2>&1 | Out-Host
-  if ($LASTEXITCODE -ne 0) { Pendiente 'No se pudo instalar el puente. Revisa tu conexión y vuelve a intentarlo.'; exit 1 }
+  if ($LASTEXITCODE -ne 0) {
+    Pendiente 'No se pudo instalar el puente. Si tienes abierto tu asistente (Claude Code, Codex), ciérralo y vuelve a correr el instalador; si no, revisa tu conexión y vuelve a intentarlo.'
+    if ($reabrir) { Pendiente 'El chat de Obed quedó cerrado: ábrelo desde DeBiens (Abrir el chat en tu computadora).' }
+    exit 1
+  }
   & $uv tool update-shell 2>&1 | Out-Null
 }
 
-# 3 · Lo demás lo hace el propio puente: carpeta, botón, asistentes, reglas y conectar.
+# 4 · Lo demás lo hace el propio puente: carpeta, botón, asistentes, reglas, conectar y (si se cerró arriba)
+#     volver a abrir el chat de Obed.
 $exe = $null
 if ($uv) {
   $bin = & $uv tool dir --bin 2>$null
   if ($LASTEXITCODE -eq 0 -and $bin) { $exe = Join-Path ($bin | Select-Object -First 1).Trim() 'obed-puente.exe' }
 }
 if ($exe -and (Test-Path -LiteralPath $exe)) {
-  if ($Ensayo) { & $exe instalar --ensayo } else { & $exe instalar }
+  if ($Ensayo) { & $exe instalar --ensayo } elseif ($reabrir) { & $exe instalar --reabrir-chat } else { & $exe instalar }
 } else {
   if ($Ensayo) { Paso '(ensayo) luego correría: obed-puente instalar' }
   else { Pendiente 'No encontré obed-puente. Cierra esta ventana, ábrela otra vez y corre: obed-puente instalar'; exit 1 }

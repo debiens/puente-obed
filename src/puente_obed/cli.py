@@ -36,6 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--guardar-en-archivo", action="store_true",
                    help="Sin llavero del sistema (WSL, servidor): guarda el vínculo en un archivo sólo tuyo.")
     i.add_argument("--sin-preguntas", action="store_true", help="Usa lo que ya está configurado.")
+    i.add_argument("--reabrir-chat", action="store_true",
+                   help="Al terminar, vuelve a abrir el chat de Obed (lo pasa el instalador cuando lo cerró para "
+                        "actualizar).")
 
     for nombre in ("conectar", "vincular"):
         c = sub.add_parser(nombre, help="Conecta esta computadora con tu cuenta de DeBiens (abre el navegador).")
@@ -83,7 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.comando == "instalar":
             return instalar.instalar(ensayo=args.ensayo, carpeta=args.carpeta, servidor=args.servidor,
-                                     archivo=args.guardar_en_archivo, sin_preguntas=args.sin_preguntas)
+                                     archivo=args.guardar_en_archivo, sin_preguntas=args.sin_preguntas,
+                                     reabrir_chat=args.reabrir_chat)
         if args.comando in ("conectar", "vincular"):
             codigo, mensaje = acciones.cmd_conectar(solo_leer=args.solo_leer, archivo=args.guardar_en_archivo)
             print(mensaje)

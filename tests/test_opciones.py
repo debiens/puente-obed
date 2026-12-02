@@ -14,7 +14,7 @@ from unittest import mock
 
 import tests  # noqa: F401
 from tests.test_espejo import FALSO, ConEspejo
-from puente_obed import acciones, lanzador
+from puente_obed import VERSION, acciones, lanzador
 from puente_obed import carpeta as carpeta_mod
 from puente_obed import config as cfgmod
 from puente_obed import opciones as op
@@ -276,7 +276,7 @@ class EnElChat(ConEspejo):
     def test_el_catalogo_llega_a_debiens_sin_la_cuenta(self):
         self.arrancar()
         cat = self.db.esperar(lambda: self.db.catalogos[-1] if self.db.catalogos else None, 20)
-        self.assertEqual(cat["version"], "0.3.1")
+        self.assertEqual(cat["version"], VERSION)
         self.assertEqual([m["id"] for m in cat["asistentes"]["claude"]["modelos"]],
                          ["opus", "sonnet", "claude-opus-4-6", "claude-haiku-4-5-20251001"])
         self.assertEqual([m["id"] for m in cat["asistentes"]["codex"]["modelos"]], ["gpt-falso-astra", "gpt-falso-sol"])

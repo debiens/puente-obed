@@ -84,7 +84,10 @@ tienen una variable `COMMIT` (vacía por omisión): con el número completo del 
 no la etiqueta.
 
 **Para actualizar**, baja y corre el instalador de la versión nueva (o `obed-puente actualizar --version 0.2.0`).
-Volver a correr el mismo instalador repara la instalación.
+Volver a correr el mismo instalador repara la instalación. Baja el instalador **cada vez** desde DeBiens: uno
+viejo (el que se quedó en Descargas) instala la versión vieja; desde la 0.3.2, el instalador te avisa si DeBiens
+ya ofrece una más nueva. Si el chat de Obed estaba abierto, el instalador lo cierra antes y lo vuelve a abrir al
+final, ya con la versión nueva.
 **Para ver qué haría sin cambiar nada**: `instalar-windows.cmd -Ensayo`, `bash instalar-macos.command --ensayo` o
 `bash instalar-linux.sh --ensayo`.
 
@@ -385,16 +388,42 @@ conecta su MCP con DeBiens). La 0.3.1 lo recorta así:
 Lo que no depende del puente: lo que tarda el modelo en contestar, y que Claude Code, con muchas herramientas de
 DeBiens, las busca cuando las necesita (una ronda más del modelo en un pedido que usa DeBiens).
 
+## Actualizar sin quedarse con lo de antes (0.3.2)
+
+Pasó el 2-dic en Linux: el vínculo de una computadora se perdió al renovarse (DeBiens lo rechazó) y el chat de Obed,
+abierto en segundo plano, se cerró solo y sin avisar. Después, al volver a correr el instalador, éste dijo «Esta
+computadora ya está conectada» (porque había algo guardado en el llavero, aunque ya no sirviera) y DeBiens seguía
+enseñando la computadora como conectada. Al pulsar «Conectar esta computadora», la conexión anterior seguía esperando
+al navegador y el botón decía «ya hay una conexión en curso». La 0.3.2:
+
+- **«Conectada» quiere decir que DeBiens la acepta ahora.** El instalador le pregunta a DeBiens; si el vínculo ya no
+  sirve, lo dice y te ofrece volver a conectar en ese momento. En el modo ensayo no se le pregunta (renovar escribiría
+  en el llavero) y nunca dice «ya está conectada».
+- **El chat de Obed de la versión de antes se cierra y se abre el nuevo.** El instalador de doble clic cierra el chat
+  abierto antes de reemplazar el puente (en Windows un programa abierto no se deja reemplazar; en macOS y Linux
+  seguiría corriendo el de antes) y, al terminar, el puente nuevo lo vuelve a abrir. El chat anota qué versión corre
+  (`espejo-estado.json` en la carpeta de configuración, sin secretos): si el botón de DeBiens encuentra uno de otra
+  versión, lo cierra y abre éste.
+- **«Abrir el chat» con el vínculo roto vuelve a conectar.** Antes abría un chat que se cerraba solo. Ahora el puente
+  te pregunta, en tu computadora, si quieres volver a conectarla; al aprobar en DeBiens, el chat queda abierto.
+- **Una conexión a medias se cancela.** Si pulsas «Conectar esta computadora» mientras otra conexión sigue esperando al
+  navegador (aprobaste y no volvió, o cerraste la pestaña), el puente te pregunta si la cancela y empieza de nuevo, en
+  vez de hacerte esperar hasta 10 minutos.
+- **Si el chat pierde el vínculo, lo dice.** En segundo plano nadie lee `espejo.log`: ahora sale una ventana que dice
+  que el chat se cerró y que hay que volver a conectar.
+- **Un instalador viejo lo avisa.** Si DeBiens ofrece una versión más nueva que la que estás instalando (un instalador
+  que se quedó en Descargas), el instalador y `obed-puente diagnostico` lo dicen.
+
 ## Los comandos
 
 | Comando | Qué hace |
 |---|---|
-| `obed-puente instalar` | Instala o vuelve a configurar (carpeta, botón, asistentes, reglas). `--ensayo` no cambia nada. |
+| `obed-puente instalar` | Instala o vuelve a configurar (carpeta, botón, asistentes, reglas). `--ensayo` no cambia nada. (0.3.2) Sólo dice «ya está conectada» si DeBiens lo confirma; si el vínculo ya no sirve, ofrece volver a conectar. `--reabrir-chat` (lo pasa el instalador de doble clic): vuelve a abrir el chat de Obed que cerró para actualizar. |
 | `obed-puente conectar` | Conecta esta computadora con tu cuenta (abre el navegador). `--solo-leer` pide sólo lectura. |
 | `obed-puente carpeta` | Cambia la carpeta de trabajo: primero te ofrece la recomendada (`DeBiens/Obed` en Documentos); si no, el selector de tu sistema. `--recomendada` la pone directo. |
 | `obed-puente diagnostico` | Dice cómo está todo, **sin llaves**: es lo que le mandas a soporte. Sí dice a nombre de quién y de qué cuenta es el vínculo. |
 | `obed-puente desvincular` | Desconecta esta computadora (DeBiens la revoca y se borra del llavero). |
-| `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. |
+| `obed-puente actualizar` | Vuelve a instalar (esta versión, o la que digas con `--version`) y a registrar todo. (0.3.2) Cierra antes el chat de Obed abierto y lo vuelve a abrir con la versión nueva. |
 | `obed-puente espejo` | Abre el chat de Obed en DeBiens con tu asistente de aquí (Ctrl+C lo cierra). `--sin-comandos`: tu asistente no corre comandos ni abre páginas. `--parar`: cierra el que esté abierto (también el de segundo plano). |
 | `obed-puente comandos si\|no` | Si el chat de Obed deja correr comandos y abrir páginas aquí (por omisión, no). Sin valor, dice cómo están. |
 | `obed-puente adelantar si\|no` | (0.3.1) Si el chat deja listo a tu asistente para el siguiente pedido de la conversación (★ sí: empieza unos segundos antes; ocupa unos 250 MB mientras espera, hasta 10 minutos). Sin valor, dice cómo está. |
@@ -427,8 +456,14 @@ trabajo y dejarle aceptar sin preguntar sólo los cambios dentro de ella.
 Corre `obed-puente diagnostico` y lee lo que dice:
 
 - **«no está conectada»**: pulsa *Conectar esta computadora* en DeBiens u `obed-puente conectar`.
-- **«ya no sirve (venció o se revocó)»**: vuelve a conectarla. El vínculo vence cuando lo dice DeBiens al aprobarlo
-  (y se cae si pasa un mes sin usarlo); mientras lo uses, se renueva solo.
+- **«ya no sirve (venció o se revocó)»** o **«PERDIDO»**: vuelve a conectarla (en DeBiens, «Volver a conectar» en la
+  ventana de Obed, o `obed-puente conectar`). El vínculo vence cuando lo dice DeBiens al aprobarlo (y se cae si pasa
+  un mes sin usarlo); mientras lo uses, se renueva solo.
+- **«abierto, pero con OTRA versión del puente»**: el chat de Obed sigue corriendo el de antes de actualizar.
+  `obed-puente espejo --parar` y ábrelo otra vez desde DeBiens (desde la 0.3.2 el instalador lo hace solo).
+- **«Hay una conexión de esta computadora a medias»**: una conexión anterior sigue esperando al navegador. Contesta que
+  sí para cancelarla y empezar de nuevo. Si aprobaste en DeBiens y la página no dijo «Listo» en tu computadora, el
+  navegador no devolvió la aprobación: vuelve a pulsar «Conectar esta computadora».
 - **«suspendida»**: el administrador de tu cuenta apagó las conexiones o este tipo de asistente, en *Configuración ›
   Conexiones*.
 - **«no tiene un llavero del sistema»** (pasa en WSL o en un servidor sin escritorio): usa el puente desde Windows,

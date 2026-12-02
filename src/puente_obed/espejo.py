@@ -1880,6 +1880,61 @@ def pedir_que_pare() -> bool:
     return True
 
 
+def esperar_que_cierre(tiempo: float = 45.0, *, paso: float = 0.25) -> bool:
+    """(0.3.2) Tras `pedir_que_pare`: espera a que el chat abierto suelte su candado (para lo que corre, vacía sus lotes
+    y se despide de DeBiens). True si se cerró a tiempo."""
+    limite = time.monotonic() + tiempo
+    while chat_abierto():
+        if time.monotonic() >= limite:
+            return False
+        time.sleep(paso)
+    return True
+
+
+def ruta_estado_chat() -> Path:
+    """(0.3.2) Qué versión del puente corre el chat abierto (y desde cuándo): lo escribe el chat al tomar su candado y lo
+    borra al soltarlo. Sin secretos. Sirve para que, tras ACTUALIZAR, el chat que seguía corriendo con el código de
+    antes se cierre y se vuelva a abrir con el nuevo (antes se quedaba el viejo: «como que se quedó con la anterior»)."""
+    return cfgmod.carpeta_config() / "espejo-estado.json"
+
+
+_VERSION_RE = re.compile(r"\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+def version_del_chat() -> str | None:
+    """La versión del chat abierto en esta computadora; None si no hay chat abierto; "" si hay uno pero no dice su
+    versión (uno de antes de la 0.3.2: se toma por viejo)."""
+    if not chat_abierto():
+        return None
+    d = None
+    for intento in range(2):
+        try:
+            d = json.loads(cfgmod.leer_seguro(ruta_estado_chat(), 10_000).decode("utf-8"))
+            break
+        except FileNotFoundError:
+            if intento == 0:
+                time.sleep(0.3)  # uno que acaba de tomar su candado todavía no lo escribe
+        except (OSError, ValueError, cfgmod.ArchivoRaro):
+            return ""
+    v = d.get("version") if isinstance(d, dict) else None
+    return v if isinstance(v, str) and _VERSION_RE.fullmatch(v) else ""
+
+
+def _anotar_estado_chat() -> None:
+    try:
+        cfgmod.escribir_atomico(ruta_estado_chat(), json.dumps(
+            {"version": VERSION, "pid": os.getpid(), "desde": int(time.time())}).encode("utf-8"), 0o600)
+    except OSError:
+        pass
+
+
+def _borrar_estado_chat() -> None:
+    try:
+        ruta_estado_chat().unlink()
+    except OSError:
+        pass
+
+
 def lanzar_en_fondo(comando: list[str]) -> bool:
     """Abre `obed-puente espejo --fondo` como un proceso aparte, sin ventana y sin terminal (lo usa el botón de DeBiens
     tras conectar o al pedir «Abrir el chat»). Si ya hay uno abierto, el nuevo se cierra solo (el candado)."""
@@ -1900,8 +1955,10 @@ def lanzar_en_fondo(comando: list[str]) -> bool:
 
 
 def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Callable[[str], object] = _imprimir,
-                  **opciones) -> int:
-    """`obed-puente espejo`: un solo bucle por computadora (candado), y sólo con la computadora conectada."""
+                  al_perder_el_vinculo: Callable[[str], object] | None = None, **opciones) -> int:
+    """`obed-puente espejo`: un solo bucle por computadora (candado), y sólo con la computadora conectada.
+    (0.3.2) `al_perder_el_vinculo`: a quién avisar, YA SUELTO el candado, si el chat se cierra porque DeBiens dejó de
+    aceptar a esta computadora (en segundo plano nadie lee la bitácora: el botón de DeBiens pone una ventana)."""
     try:
         candado = Candado(cfgmod.asegurar_carpeta_config() / "espejo.lock", esperar=False)
         candado.__enter__()
@@ -1909,7 +1966,9 @@ def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Calla
         avisar("Ya hay un «obed-puente espejo» abierto en esta computadora (en otra ventana). Usa ése, o ciérralo con "
                "Ctrl+C antes de abrir otro.")
         return 3
+    perdido: str | None = None
     try:
+        _anotar_estado_chat()
         try:
             cred = almacen.leer(cfg.origen)
         except llavero.SinLlavero as e:
@@ -1919,6 +1978,11 @@ def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Calla
             avisar("Esta computadora no está conectada con DeBiens: pulsa «Conectar esta computadora» en DeBiens "
                    "(Configuración › Conexiones) o corre «obed-puente conectar».")
             return 1
+        if cred.get("perdido"):
+            # (0.3.2) DeBiens ya lo rechazó al renovarlo: abrir el chat sólo lo dejaría intentando. Se dice, y ya.
+            perdido = oauth.PERDIDO
+            avisar(perdido)
+            return 1
         if not cfg.carpeta:
             avisar("Ojo: todavía no eliges la carpeta de trabajo; los pedidos no van a correr hasta que la elijas "
                    "(«obed-puente carpeta»).")
@@ -1927,10 +1991,19 @@ def correr_espejo(cfg: cfgmod.Config, almacen: llavero.Almacen, *, avisar: Calla
         except OSError:
             pass
         opciones.setdefault("marca_parar", marca_parar())
-        return Espejo(cfg, almacen, avisar=avisar, **opciones).correr()
+        e = Espejo(cfg, almacen, avisar=avisar, **opciones)
+        codigo = e.correr()
+        perdido = e.fatal
+        return codigo
     finally:
         try:
             marca_parar().unlink()
         except OSError:
             pass
+        _borrar_estado_chat()
         candado.__exit__(None, None, None)
+        if perdido and al_perder_el_vinculo is not None:
+            try:
+                al_perder_el_vinculo(perdido)
+            except Exception:  # un aviso que no sale no cambia cómo terminó el chat
+                pass
