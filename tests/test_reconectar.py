@@ -135,8 +135,9 @@ class ElCandadoDeRenovar(ConCarpeta):
                     # Y además se toma el de la carpeta de este proceso (el que usan las versiones de antes), en orden.
                     dos = llavero.AlmacenLlavero().candados_renovar()
                     self.assertEqual(dos, sorted(dos, key=str))
-                    self.assertIn(a, dos)
-                    self.assertIn(Path(self.tmp.name) / "renovar.lock", dos)
+                    self.assertIn(os.path.realpath(a), [os.path.realpath(x) for x in dos])
+                    self.assertIn(os.path.realpath(Path(self.tmp.name) / "renovar.lock"), [os.path.realpath(x) for x in dos])
+                    self.assertEqual(len(dos), 2)
             # Con un archivo, va junto al archivo (que sí vive en la carpeta de configuración).
             self.assertEqual(AlmacenArchivo().candado_renovar(), Path(self.tmp.name) / "renovar.lock")
             self.assertEqual(AlmacenArchivo().candados_renovar(), [Path(self.tmp.name) / "renovar.lock"])

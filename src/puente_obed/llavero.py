@@ -195,9 +195,16 @@ class AlmacenLlavero(Almacen):
     def candados_renovar(self) -> list[Path]:
         """El fijo y, si es otro, el de la carpeta de configuración de este proceso: el que usan las versiones de antes
         (0.3.0 y 0.3.1, que pueden seguir vivas mientras se actualiza). Los dos, en orden de ruta."""
-        fijo = self.candado_renovar()
-        de_la_config = cfgmod.carpeta_config() / "renovar.lock"
-        return sorted({str(fijo): fijo, str(de_la_config): de_la_config}.values(), key=str)
+        def real(p: Path) -> Path:
+            # El MISMO archivo por dos caminos (un enlace, `XDG_CONFIG_HOME` apuntando a ~/.config) se toma una sola vez:
+            # dos `flock` del mismo proceso sobre el mismo archivo se traban entre sí.
+            try:
+                return Path(os.path.realpath(p.parent)) / p.name
+            except (OSError, ValueError):
+                return p
+
+        rutas = {real(p) for p in (self.candado_renovar(), cfgmod.carpeta_config() / "renovar.lock")}
+        return sorted(rutas, key=str)
 
     def leer(self, origen: str) -> dict | None:
         kr = self._keyring()
