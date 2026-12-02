@@ -83,7 +83,7 @@ def confirmar(titulo: str, texto: str) -> bool:
             if r is not None:
                 return r.returncode == 0
         if shutil.which("kdialog"):
-            r = _correr(["kdialog", "--title", titulo, "--yesno", texto])
+            r = _correr(["kdialog", "--title", _plano_kdialog(titulo), "--yesno", _plano_kdialog(texto)])
             if r is not None:
                 return r.returncode == 0
     if _terminal():
@@ -93,6 +93,12 @@ def confirmar(titulo: str, texto: str) -> bool:
         except (EOFError, KeyboardInterrupt):
             return False
     return False
+
+
+def _plano_kdialog(t: str) -> str:
+    """kdialog pinta como texto enriquecido de Qt lo que parece HTML: un nombre que viene de DeBiens (el de una cuenta lo
+    escribe su administrador) con «<» podría darle formato o un enlace. Sin «<» ni «>», siempre texto llano."""
+    return t.replace("<", "‹").replace(">", "›")
 
 
 def avisar(titulo: str, texto: str) -> None:
@@ -113,7 +119,7 @@ def avisar(titulo: str, texto: str) -> None:
     elif _hay_escritorio() and shutil.which("zenity"):
         _correr(["zenity", "--info", "--no-markup", "--title", titulo, "--text", texto])
     elif _hay_escritorio() and shutil.which("kdialog"):
-        _correr(["kdialog", "--title", titulo, "--msgbox", texto])
+        _correr(["kdialog", "--title", _plano_kdialog(titulo), "--msgbox", _plano_kdialog(texto)])
 
 
 def elegir_carpeta(titulo: str, inicial: str | None = None) -> str | None:

@@ -40,10 +40,15 @@ class Vinculo(unittest.TestCase):
             acciones.describir_vinculo({**self.BASE, "apps": apps})
         self.assertLessEqual(acciones.apps_del_vinculo({**self.BASE, "apps": [{"nombre": "A"}] * 40}).count("A"), 10)
 
-    def test_la_regla_para_el_asistente(self):
+    def test_las_reglas_de_la_carpeta_no_cambian(self):
+        # Revisión del puente: cambiar el texto del bloque haría que la cuarentena se llevara CLAUDE.md, AGENTS.md y
+        # GEMINI.md al actualizar. La regla de «una app por llamada» llega por DeBiens (initialize, mis_apps y el sello).
         r = asistentes.reglas("/c")
-        self.assertIn("mis_apps", r)
-        self.assertIn("[App:", r)
+        self.assertNotIn("mis_apps", r)
+
+    def test_kdialog_texto_llano(self):
+        from puente_obed import dialogos
+        self.assertEqual(dialogos._plano_kdialog("<b>Cuenta</b> & <a href='x'>"), "‹b›Cuenta‹/b› & ‹a href='x'›")
 
 
 if __name__ == "__main__":
