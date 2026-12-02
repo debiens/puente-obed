@@ -142,6 +142,22 @@ class ElCandadoDeRenovar(ConCarpeta):
             self.assertEqual(AlmacenArchivo().candado_renovar(), Path(self.tmp.name) / "renovar.lock")
             self.assertEqual(AlmacenArchivo().candados_renovar(), [Path(self.tmp.name) / "renovar.lock"])
 
+    def test_el_mismo_archivo_por_dos_caminos_se_toma_una_vez(self):
+        """Si la carpeta de configuración es la fija por otro camino (un enlace), es UN candado: tomarlo dos veces en el
+        mismo proceso se trabaría."""
+        if os.name != "posix":
+            self.skipTest("enlaces de POSIX")
+        casa = Path(self.tmp.name) / "casa"
+        with mock.patch.dict(os.environ, {"HOME": str(casa)}):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            fijo = llavero.AlmacenLlavero().candado_renovar()
+            enlace = Path(self.tmp.name) / "enlace"
+            enlace.symlink_to(fijo.parent)
+            with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(enlace)}):
+                self.assertEqual(len(llavero.AlmacenLlavero().candados_renovar()), 1)
+                with oauth._candados_renovar(llavero.AlmacenLlavero()):
+                    pass
+
     def test_los_dos_candados_se_toman_y_se_sueltan(self):
         """Dos procesos con XDG distinto: los dos toman el fijo; uno de antes (sólo el de su carpeta) también se turna."""
         from puente_obed.candado import CandadoOcupado
