@@ -105,7 +105,7 @@ En DeBiens: **Configuración › Conexiones › Conectar esta computadora**.
 
 Sin el botón: en una terminal, `obed-puente conectar`.
 
-### Si tienes varias apps de DeBiens (una administradora y tu familia, con el mismo correo)
+### Si tienes varias apps de DeBiens (una administradora y tu familia, con el mismo correo; 0.3.3)
 
 Al aprobar, DeBiens pregunta **a qué apps entra** esta computadora: *Todas tus apps* (la recomendada), *Sólo ésta* o
 las que marques. Es **un solo vínculo por computadora y persona**:
