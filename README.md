@@ -414,13 +414,14 @@ al navegador y el botón decía «ya hay una conexión en curso». La 0.3.2:
 - **Un instalador viejo lo avisa.** Si DeBiens ofrece una versión más nueva que la que estás instalando (un instalador
   que se quedó en Descargas), el instalador y `obed-puente diagnostico` lo dicen.
 - **El candado de renovar va con el vínculo.** Con el llavero del sistema (uno por persona), todos los procesos del
-  puente se turnan con el mismo candado aunque arranquen con otra carpeta de configuración. El 1-dic, unos chats
+  puente se turnan con el mismo candado (una ruta fija, que no cambia con otra carpeta de configuración ni con
+  `XDG_CONFIG_HOME`; y además el de su carpeta, el que usan las versiones de antes). El 1-dic, unos chats
   arrancados por las pruebas del puente con una carpeta temporal usaron el vínculo del llavero con su propio candado;
   renovaron a la vez con el mismo token y DeBiens, como debe, revocó la conexión entera. Las pruebas ya no tocan el
   llavero ni arrancan un chat de verdad.
 - **Se reabre igual que estaba.** Sólo se vuelve a abrir solo un chat que estaba en segundo plano (el del botón de
   DeBiens), y sin comandos si así estaba; uno abierto en una terminal se cierra (corría el código de antes) y se te pide
-  abrirlo allá. Antes del «Sí» a «¿Abrir el chat?», el puente sólo mira lo de tu computadora: no sale a la red.
+  abrirlo allá. Antes del «Sí» a «¿Abrir el chat?», el puente no toca nada: ni la red ni el llavero.
 
 ## Los comandos
 

@@ -85,12 +85,20 @@ def carpeta_config() -> Path:
     return carpeta_config_de_siempre()
 
 
+def carpeta_del_candado_del_llavero() -> Path:
+    """(0.3.2) Dónde vive el candado de renovar cuando el vínculo está en el llavero del sistema: una ruta FIJA por
+    persona, que no cambia con `PUENTE_OBED_CONFIG` ni (en Linux) con `XDG_CONFIG_HOME` —que puede estar puesta en la
+    terminal y no en el escritorio—. El llavero es UNO por persona: todo proceso que lo use tiene que turnarse con el
+    mismo candado. El 1-dic, unos chats que arrancaron con otra carpeta (pruebas del puente) usaron el vínculo del
+    llavero con su propio candado; renovaron a la vez con el mismo token y DeBiens, como debe, revocó la conexión
+    entera."""
+    if sys.platform in ("win32", "darwin"):
+        return carpeta_config_de_siempre()
+    return Path.home() / ".config" / "debiens-puente-obed"
+
+
 def carpeta_config_de_siempre() -> Path:
-    """La de siempre, SIN mirar `PUENTE_OBED_CONFIG`. (0.3.2) Ahí va el candado de renovar cuando el vínculo vive en el
-    llavero del sistema: el llavero es UNO por persona (no depende de la carpeta de configuración) y todo proceso que
-    lo use tiene que turnarse con el mismo candado. El 1-dic, unos chats que arrancaron con otra carpeta (pruebas del
-    puente) usaron el vínculo del llavero con su propio candado; renovaron a la vez con el mismo token y DeBiens, como
-    debe, revocó la conexión entera."""
+    """La de siempre, SIN mirar `PUENTE_OBED_CONFIG`."""
     casa = Path.home()
     if sys.platform == "win32":
         base = os.environ.get("APPDATA")

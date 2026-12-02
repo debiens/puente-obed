@@ -13,6 +13,7 @@ import json
 import os
 import tempfile
 import threading
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -127,8 +128,34 @@ class ElCandadoDeRenovar(ConCarpeta):
             self.assertEqual(a, b)
             self.assertTrue(str(a).startswith(str(casa)))
             self.assertNotIn("otra", str(a))
+            # (Vuelta corta) Tampoco cambia con XDG_CONFIG_HOME (puesta en la terminal y no en el escritorio).
+            if sys.platform.startswith("linux"):
+                with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(Path(self.tmp.name) / "xdg")}):
+                    self.assertEqual(llavero.AlmacenLlavero().candado_renovar(), a)
+                    # Y además se toma el de la carpeta de este proceso (el que usan las versiones de antes), en orden.
+                    dos = llavero.AlmacenLlavero().candados_renovar()
+                    self.assertEqual(dos, sorted(dos, key=str))
+                    self.assertIn(a, dos)
+                    self.assertIn(Path(self.tmp.name) / "renovar.lock", dos)
             # Con un archivo, va junto al archivo (que sí vive en la carpeta de configuración).
             self.assertEqual(AlmacenArchivo().candado_renovar(), Path(self.tmp.name) / "renovar.lock")
+            self.assertEqual(AlmacenArchivo().candados_renovar(), [Path(self.tmp.name) / "renovar.lock"])
+
+    def test_los_dos_candados_se_toman_y_se_sueltan(self):
+        """Dos procesos con XDG distinto: los dos toman el fijo; uno de antes (sólo el de su carpeta) también se turna."""
+        from puente_obed.candado import CandadoOcupado
+
+        r1, r2 = Path(self.tmp.name) / "a" / "renovar.lock", Path(self.tmp.name) / "b" / "renovar.lock"
+        alm = AlmacenMemoria()
+        alm.candados_renovar = lambda: [r1, r2]
+        with oauth._candados_renovar(alm):
+            for r in (r1, r2):
+                with self.assertRaises(CandadoOcupado):
+                    Candado(r, esperar=False).__enter__()
+        for r in (r1, r2):
+            c = Candado(r, esperar=False)
+            c.__enter__()
+            c.__exit__(None, None, None)
 
     def test_la_sesion_se_turna_con_el_candado_del_almacen(self):
         db = DeBiensFalso()
@@ -286,19 +313,22 @@ class ElBoton(ConCarpeta):
                                        lanzar_chat=self.lanzar)
                 self.assertEqual(r, 0)
                 con.assert_called_once()
-                self.assertEqual(len(self.preguntas), 1)
-                self.assertIn("¿Volver a conectar esta computadora", self.preguntas[0])
-                self.assertIn("https://app.debiens.com.mx", self.preguntas[0])
+                # Primero «¿Abrir el chat?» (antes no se toca nada) y, con el vínculo roto, «¿Volver a conectar?».
+                self.assertEqual(len(self.preguntas), 2)
+                self.assertIn("¿Abrir el chat", self.preguntas[0])
+                self.assertIn("¿Volver a conectar esta computadora", self.preguntas[1])
+                self.assertIn("https://app.debiens.com.mx", self.preguntas[1])
                 self.assertEqual(len(self.lanzados), 1)
-                self.assertIs(ev.call_args.kwargs.get("preguntar_a_debiens"), False)  # antes del «Sí», sólo lo local
-        # Si la persona dice que no: ni se conecta ni se abre nada.
-        with mock.patch.object(acciones, "estado_del_vinculo", return_value=(acciones.VINCULO_PERDIDO, None, "x")), \
+                ev.assert_called_once()
+        # Si la persona dice que no: ni se mira el vínculo, ni se conecta, ni se abre nada.
+        with mock.patch.object(acciones, "estado_del_vinculo", return_value=(acciones.VINCULO_PERDIDO, None, "x")) as ev, \
                 mock.patch.object(acciones, "cmd_conectar") as con:
             self.lanzados.clear()
             r = acciones.cmd_abrir("debiens-puente://espejo", confirmar=self.confirmar(False), avisar=self.avisar,
                                    lanzar_chat=self.lanzar)
             self.assertEqual((r, self.lanzados), (1, []))
             con.assert_not_called()
+            ev.assert_not_called()
 
     def test_debiens_se_pregunta_solo_despues_del_si(self):
         """(Revisión, MEDIO-1) Una página dispara «espejo»: antes del «Sí» no se sale a la red ni se renueva nada; si
@@ -313,11 +343,15 @@ class ElBoton(ConCarpeta):
             c = alm.leer(db.origen)
             alm.guardar(db.origen, {**c, "access_expira": 0})  # vencido: preguntar a DeBiens lo renovaría
             antes = db.renovaciones_hechas
+            lecturas = []
+            leer = alm.leer
+            alm.leer = lambda o: lecturas.append(o) or leer(o)
             with mock.patch.object(llavero, "almacen_de", return_value=alm):
                 r = acciones.cmd_abrir("debiens-puente://espejo", confirmar=self.confirmar(False), avisar=self.avisar,
                                        lanzar_chat=self.lanzar)
                 self.assertEqual(r, 1)
                 self.assertEqual(db.renovaciones_hechas, antes)  # con el «No», nada salió a la red
+                self.assertEqual(lecturas, [])  # ni se leyó el llavero (leerlo puede pedir desbloquearlo)
                 db.revocada = True
                 self.preguntas.clear()
                 with mock.patch.object(acciones, "cmd_conectar", return_value=(0, "Listo.")) as con:

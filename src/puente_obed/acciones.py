@@ -53,7 +53,8 @@ def describir_vinculo(info: dict) -> str:
     quien = tr.para_terminal(info.get("persona") or "—", 80)
     cuenta = tr.para_terminal(info.get("cuenta") or "", 80)
     return (f"de {quien}" + (f", en la cuenta {cuenta}" if cuenta else "")
-            + f", {texto_permiso(info.get('permiso'))}, vence el {_fecha(info.get('expira_at'))}")
+            + f", {tr.para_terminal(texto_permiso(info.get('permiso')), 80)}, vence el "
+            + tr.para_terminal(_fecha(info.get('expira_at')), 20))
 
 
 # ── La carpeta ────────────────────────────────────────────────────────────────
@@ -356,18 +357,15 @@ def _atender_el_boton(accion: str, *, confirmar, avisar, abrir_navegador, elegir
         # (nunca del enlace) y la carpeta donde trabajará el asistente.
         if not cfg.carpeta:
             return 1, "Primero elige la carpeta de trabajo (en DeBiens, «Elegir la carpeta», u «obed-puente carpeta»)."
-        almacen = llavero.almacen_de(cfg)
-        # (0.3.2) Antes del «Sí», SÓLO lo local (sin red ni renovar: revisión): sin vínculo, o marcado como perdido, se
-        # ofrece volver a conectar en vez de abrir un chat que se cerraría solo.
-        estado, _, texto = estado_del_vinculo(cfg, almacen, preguntar_a_debiens=False)
-        if estado in (SIN_VINCULO, VINCULO_PERDIDO):
-            return _conectar_desde_el_boton(cfg, texto + volver, **opciones)
+        # (0.3.2, revisión) Primero el «Sí», sin tocar nada: ni la red, ni renovar, ni el llavero (leerlo puede pedir
+        # desbloquearlo, y eso lo dispararía una página antes de la pregunta del puente).
         if not confirmar(TITULO, f"¿Abrir el chat de Obed en esta computadora?\n\nLo que pidas en la ventana de Obed de "
                                  f"DeBiens ({cfg.origen}) lo hará tu asistente aquí, en {cfg.carpeta}; lo que no sea "
                                  "seguro te pide permiso allá. Si tú no lo pediste, contesta que no."):
             return 1, None
-        # Ya con el «Sí»: ¿DeBiens lo acepta? Si lo rechaza, la segunda pregunta es volver a conectar.
-        estado, _, texto = estado_del_vinculo(cfg, almacen)
+        # Ya con el «Sí»: ¿hay vínculo y DeBiens lo acepta? Si no, la segunda pregunta es volver a conectar (antes se
+        # abría un chat que se cerraba solo).
+        estado, _, texto = estado_del_vinculo(cfg, llavero.almacen_de(cfg))
         if estado in (SIN_VINCULO, VINCULO_PERDIDO):
             return _conectar_desde_el_boton(cfg, texto + volver, **opciones)
         if estado == VINCULO_SUSPENDIDO:

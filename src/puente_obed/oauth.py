@@ -11,6 +11,7 @@ Las piezas: descubrir (RFC 9728 y 8414), registrarse (RFC 7591), PKCE S256 (RFC 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import html
@@ -205,11 +206,18 @@ def _tokens(r: red.Respuesta) -> dict:
             "access_expira": int(time.time()) + dura, "scope": str(d.get("scope") or "")[:40]}
 
 
-def _candado_renovar(almacen: Almacen):
-    """(0.3.2) El candado de renovar va con donde vive el vínculo (`Almacen.candado_renovar`), no con la carpeta de
-    configuración de cada proceso: con el llavero del sistema, todos los procesos de la persona se turnan igual."""
-    f = getattr(almacen, "candado_renovar", None)
-    return f() if callable(f) else cfgmod.carpeta_config() / "renovar.lock"
+@contextlib.contextmanager
+def _candados_renovar(almacen: Almacen):
+    """(0.3.2) El candado de renovar va con donde vive el vínculo (`Almacen.candados_renovar`), no sólo con la carpeta
+    de configuración de cada proceso: con el llavero del sistema, todos los procesos de la persona se turnan con uno
+    fijo, y además con el de su carpeta (el que usan las versiones de antes). Se toman en orden de ruta: dos procesos
+    nunca se traban entre sí."""
+    f = getattr(almacen, "candados_renovar", None)
+    rutas = f() if callable(f) else [cfgmod.carpeta_config() / "renovar.lock"]
+    with contextlib.ExitStack() as pila:
+        for r in rutas:
+            pila.enter_context(Candado(r))
+        yield
 
 
 def marca_cancelar():
@@ -285,7 +293,7 @@ def conectar(cfg: cfgmod.Config, almacen: Almacen, *, abrir_navegador: Callable[
         "client_id": client_id, "code_verifier": verificador, "resource": meta.recurso,
     }))
     nueva = {"client_id": client_id, **t, "conectado_at": int(time.time())}
-    with Candado(_candado_renovar(almacen)):
+    with _candados_renovar(almacen):
         vieja = almacen.leer(origen)
         almacen.guardar(origen, nueva)
     if vieja and vieja.get("refresh_token") != nueva["refresh_token"]:
@@ -337,7 +345,7 @@ class Sesion:
             raise VinculoPerdido(PERDIDO)
         if rechazado is None and c["access_expira"] > time.time() + self.MARGEN:
             return c["access_token"]
-        with Candado(_candado_renovar(self.almacen)):
+        with _candados_renovar(self.almacen):
             c = self.credencial()
             if not c:
                 raise SinVinculo("Esta computadora ya no está conectada con DeBiens. Vuelve a conectarla.")

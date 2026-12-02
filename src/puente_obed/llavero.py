@@ -90,6 +90,10 @@ class Almacen:
         lo toma por un robo y revoca la conexión entera (pasó el 1-dic)."""
         return cfgmod.carpeta_config() / "renovar.lock"
 
+    def candados_renovar(self) -> list[Path]:
+        """Todos los que hay que tomar, en orden de ruta (así dos procesos nunca se traban entre sí)."""
+        return [self.candado_renovar()]
+
     # Las llaves de API de la persona (no son del vínculo): `proveedor` es «anthropic» u «openai».
     def leer_llave(self, proveedor: str) -> str | None:
         raise NotImplementedError
@@ -177,9 +181,9 @@ class AlmacenLlavero(Almacen):
         self._keyring()
 
     def candado_renovar(self) -> Path:
-        """El llavero del sistema es UNO por persona, sea cual sea la carpeta de configuración (`PUENTE_OBED_CONFIG`):
-        su candado, en la carpeta de siempre (la misma que usaban las versiones de antes sin esa variable)."""
-        c = cfgmod.carpeta_config_de_siempre()
+        """El llavero del sistema es UNO por persona, sea cual sea la carpeta de configuración: su candado, en una ruta
+        FIJA (sin `PUENTE_OBED_CONFIG` ni `XDG_CONFIG_HOME`: revisión de la 0.3.2)."""
+        c = cfgmod.carpeta_del_candado_del_llavero()
         try:
             c.mkdir(parents=True, exist_ok=True)
             if os.name == "posix":
@@ -187,6 +191,13 @@ class AlmacenLlavero(Almacen):
         except OSError:
             pass
         return c / "renovar.lock"
+
+    def candados_renovar(self) -> list[Path]:
+        """El fijo y, si es otro, el de la carpeta de configuración de este proceso: el que usan las versiones de antes
+        (0.3.0 y 0.3.1, que pueden seguir vivas mientras se actualiza). Los dos, en orden de ruta."""
+        fijo = self.candado_renovar()
+        de_la_config = cfgmod.carpeta_config() / "renovar.lock"
+        return sorted({str(fijo): fijo, str(de_la_config): de_la_config}.values(), key=str)
 
     def leer(self, origen: str) -> dict | None:
         kr = self._keyring()
