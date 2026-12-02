@@ -84,6 +84,12 @@ class Almacen:
     def comprobar(self) -> None:
         """Lanza `SinLlavero` si no se puede usar."""
 
+    def candado_renovar(self) -> Path:
+        """(0.3.2) El candado con que se turnan los procesos para renovar el vínculo: va con DONDE VIVE el vínculo. Dos
+        procesos que leen el mismo vínculo con candados distintos pueden renovar a la vez con el mismo token, y DeBiens
+        lo toma por un robo y revoca la conexión entera (pasó el 1-dic)."""
+        return cfgmod.carpeta_config() / "renovar.lock"
+
     # Las llaves de API de la persona (no son del vínculo): `proveedor` es «anthropic» u «openai».
     def leer_llave(self, proveedor: str) -> str | None:
         raise NotImplementedError
@@ -170,6 +176,18 @@ class AlmacenLlavero(Almacen):
     def comprobar(self) -> None:
         self._keyring()
 
+    def candado_renovar(self) -> Path:
+        """El llavero del sistema es UNO por persona, sea cual sea la carpeta de configuración (`PUENTE_OBED_CONFIG`):
+        su candado, en la carpeta de siempre (la misma que usaban las versiones de antes sin esa variable)."""
+        c = cfgmod.carpeta_config_de_siempre()
+        try:
+            c.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(c, 0o700)
+        except OSError:
+            pass
+        return c / "renovar.lock"
+
     def leer(self, origen: str) -> dict | None:
         kr = self._keyring()
         try:
@@ -234,6 +252,9 @@ class AlmacenArchivo(Almacen):
     @property
     def ruta(self) -> Path:
         return self.carpeta / "credencial.json"
+
+    def candado_renovar(self) -> Path:
+        return self.carpeta / "renovar.lock"  # junto al archivo del vínculo
 
     @property
     def ruta_llaves(self) -> Path:

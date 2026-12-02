@@ -201,6 +201,13 @@ def _tokens(r: red.Respuesta) -> dict:
             "access_expira": int(time.time()) + dura, "scope": str(d.get("scope") or "")[:40]}
 
 
+def _candado_renovar(almacen: Almacen):
+    """(0.3.2) El candado de renovar va con donde vive el vínculo (`Almacen.candado_renovar`), no con la carpeta de
+    configuración de cada proceso: con el llavero del sistema, todos los procesos de la persona se turnan igual."""
+    f = getattr(almacen, "candado_renovar", None)
+    return f() if callable(f) else cfgmod.carpeta_config() / "renovar.lock"
+
+
 def marca_cancelar():
     """(0.3.2) La marca con que otra pulsación de «Conectar esta computadora» le pide a una conexión que se quedó
     esperando al navegador (la persona aprobó y el código nunca volvió, o cerró la pestaña) que se cancele. Vive en la
@@ -271,7 +278,7 @@ def conectar(cfg: cfgmod.Config, almacen: Almacen, *, abrir_navegador: Callable[
         "client_id": client_id, "code_verifier": verificador, "resource": meta.recurso,
     }))
     nueva = {"client_id": client_id, **t, "conectado_at": int(time.time())}
-    with Candado(cfgmod.carpeta_config() / "renovar.lock"):
+    with Candado(_candado_renovar(almacen)):
         vieja = almacen.leer(origen)
         almacen.guardar(origen, nueva)
     if vieja and vieja.get("refresh_token") != nueva["refresh_token"]:
@@ -323,7 +330,7 @@ class Sesion:
             raise VinculoPerdido(PERDIDO)
         if rechazado is None and c["access_expira"] > time.time() + self.MARGEN:
             return c["access_token"]
-        with Candado(cfgmod.carpeta_config() / "renovar.lock"):
+        with Candado(_candado_renovar(self.almacen)):
             c = self.credencial()
             if not c:
                 raise SinVinculo("Esta computadora ya no está conectada con DeBiens. Vuelve a conectarla.")

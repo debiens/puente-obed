@@ -112,6 +112,42 @@ class EstadoDelVinculo(ConCarpeta):
         self.assertFalse(acciones.es_mas_nueva(None, "0.3.2"))
 
 
+class ElCandadoDeRenovar(ConCarpeta):
+    """La causa del 1-dic: unos chats arrancados con OTRA carpeta de configuración usaron el vínculo del llavero (que es
+    uno por persona) con su propio candado de renovar; renovaron a la vez con el mismo token y DeBiens revocó la conexión
+    entera. Ahora el candado va con donde vive el vínculo."""
+
+    def test_con_el_llavero_es_uno_aunque_cambie_la_carpeta(self):
+        casa = Path(self.tmp.name) / "casa"
+        with mock.patch.dict(os.environ, {"HOME": str(casa), "APPDATA": str(casa / "AppData")}):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            a = llavero.AlmacenLlavero().candado_renovar()
+            with mock.patch.dict(os.environ, {"PUENTE_OBED_CONFIG": str(Path(self.tmp.name) / "otra")}):
+                b = llavero.AlmacenLlavero().candado_renovar()
+            self.assertEqual(a, b)
+            self.assertTrue(str(a).startswith(str(casa)))
+            self.assertNotIn("otra", str(a))
+            # Con un archivo, va junto al archivo (que sí vive en la carpeta de configuración).
+            self.assertEqual(AlmacenArchivo().candado_renovar(), Path(self.tmp.name) / "renovar.lock")
+
+    def test_la_sesion_se_turna_con_el_candado_del_almacen(self):
+        db = DeBiensFalso()
+        try:
+            cfg = cfgmod.Config(servidor=db.origen)
+            alm = AlmacenMemoria()
+            oauth.conectar(cfg, alm, abrir_navegador=db.navegador, avisar=lambda t: None, tiempo=10)
+            propio = Path(self.tmp.name) / "del-almacen" / "renovar.lock"
+            alm.candado_renovar = lambda: propio
+            c = alm.leer(db.origen)
+            alm.guardar(db.origen, {**c, "access_expira": 0})
+            with mock.patch.object(oauth, "Candado", wraps=oauth.Candado) as cand:
+                oauth.Sesion(cfg, alm).acceso()
+            self.assertEqual(cand.call_args[0][0], propio)
+            self.assertEqual(db.renovaciones_hechas, 1)
+        finally:
+            db.cerrar()
+
+
 class ConexionAMedias(EstadoDelVinculo):
     def test_otra_pulsacion_la_cancela(self):
         """Una conexión espera al navegador (que nunca devuelve la aprobación): la marca la cancela en menos de un
