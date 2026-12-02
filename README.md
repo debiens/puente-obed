@@ -105,6 +105,19 @@ En DeBiens: **Configuración › Conexiones › Conectar esta computadora**.
 
 Sin el botón: en una terminal, `obed-puente conectar`.
 
+### Si tienes varias apps de DeBiens (una administradora y tu familia, con el mismo correo)
+
+Al aprobar, DeBiens pregunta **a qué apps entra** esta computadora: *Todas tus apps* (la recomendada), *Sólo ésta* o
+las que marques. Es **un solo vínculo por computadora y persona**:
+
+- La app en la que apruebas queda como la **activa**: ahí entra tu asistente sin decir otra cosa y ahí atiende el chat
+  de Obed de esta computadora. Para que el chat atienda otra de tus apps, en esa app pulsa **Atender aquí** (en la
+  ventana de Obed) o **Usar aquí** (Configuración › Conexiones). Lo cambias tú en DeBiens; tu asistente no puede.
+- Tu asistente ve tus apps con la herramienta `mis_apps` y trabaja en otra pasando `app` en cualquier herramienta. Cada
+  llamada trabaja en **una sola** app y cada respuesta empieza con `[App: …]`.
+- Le quitas una app o lo revocas en todas en Configuración › Conexiones. Para varias apps dura **90 días** como mucho.
+- `obed-puente diagnostico` dice a qué apps entra («abre tus apps: …, la activa»).
+
 ## Usarlo
 
 Abre tu asistente **dentro de la carpeta de trabajo** y pídele, por ejemplo:

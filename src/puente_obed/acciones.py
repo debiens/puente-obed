@@ -48,11 +48,32 @@ def texto_permiso(p: object) -> str:
         str(p), str(p or "—"))
 
 
+def apps_del_vinculo(info: dict) -> str:
+    """(DeBiens 830, una conexión para todas tus apps) Si el vínculo entra a varias apps de la persona: «abre tus apps:
+    X (activa), Y». Si no, ''. Sólo nombres (los da DeBiens), como texto de terminal; como mucho 10. Una que hoy no
+    sirve lo dice."""
+    apps = info.get("apps")
+    if not isinstance(apps, list):
+        return ""
+    nombres = []
+    for a in apps[:10]:
+        if not isinstance(a, dict) or not isinstance(a.get("nombre"), str):
+            continue
+        n = tr.para_terminal(a["nombre"], 80)
+        if a.get("activa") is True:
+            n += " (activa)"
+        elif a.get("sirve") is False:
+            n += " (hoy no entra)"
+        nombres.append(n)
+    return "abre tus apps: " + ", ".join(nombres) if len(nombres) > 1 else ""
+
+
 def describir_vinculo(info: dict) -> str:
     # (revisión 0.3.2) Viene de DeBiens y sale en la terminal y en ventanas: sin controles ni invisibles.
     quien = tr.para_terminal(info.get("persona") or "—", 80)
     cuenta = tr.para_terminal(info.get("cuenta") or "", 80)
-    return (f"de {quien}" + (f", en la cuenta {cuenta}" if cuenta else "")
+    varias = apps_del_vinculo(info)
+    return (f"de {quien}" + (f", en la cuenta {cuenta}" if cuenta else "") + (f" ({varias})" if varias else "")
             + f", {tr.para_terminal(texto_permiso(info.get('permiso')), 80)}, vence el "
             + tr.para_terminal(_fecha(info.get('expira_at')), 20))
 

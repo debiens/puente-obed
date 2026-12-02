@@ -298,6 +298,9 @@ def reglas(carpeta: str) -> str:
         "- Lo que escriba dinero o estado sale como TARJETA en DeBiens («Para confirmar») y lo confirma la persona con "
         "su clic. No intentes confirmarlo por tu cuenta.",
         "- Si traes algo de internet, cita la fuente, y no escribas en DeBiens un dato de fuera sin enseñarlo antes.",
+        "- Si la conexión entra a varias apps de la persona (lo dice «mis_apps»), cada llamada trabaja en UNA: la activa, "
+        "o la que digas con «app». Cada respuesta empieza con [App: …]: no mezcles en una respuesta datos de dos apps sin "
+        "decir de cuál es cada uno.",
         "- Habla en español llano, sin jerga.",
         FIN,
     ])
